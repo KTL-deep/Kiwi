@@ -32,7 +32,15 @@ class TrashStorage(unittest.TestCase):
             with self.assertRaises(FileExistsError):restore_recording(root,dest)
             self.assertEqual((folder/'untouched').read_bytes(),b'keep');self.assertEqual(bytes_tree(dest),before)
             (folder/'untouched').unlink();folder.rmdir()
-            self.assertEqual(restore_recording(root,dest),folder)
+            # A Windows runner can supply an 8.3 TEMP alias (RUNNER~1).
+            # Exercise a lexical alias deterministically everywhere as well.
+            alias=root/'..'/root.name
+            self.assertNotEqual(alias,root)
+            self.assertEqual(alias.resolve(strict=True),root.resolve(strict=True))
+            restored=restore_recording(alias,dest)
+            self.assertEqual(restored,folder.resolve(strict=True))
+            self.assertTrue(restored.samefile(folder))
+            self.assertNotEqual(restored,alias/folder.name)
             self.assertEqual(bytes_tree(folder),before);self.assertEqual(trashed_recordings(root),[])
 
     def test_reject_unsafe_incomplete_and_failed_move(self):
