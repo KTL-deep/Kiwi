@@ -145,4 +145,4 @@ if not portable_only:
     launch(install,root,meeting,'0.4.0')
     launch(install,root,meeting,'0.4.0')
     assert manifest(meeting)==preserved and (root/'settings.json').read_bytes()==old_settings
-    print('Actual isolated 0.3.0 → 0.4.0 Setup update and repeat launch PASS',flush=True)
+    print('Actual isolated 0.3.0 -> 0.4.0 Setup update and repeat launch PASS',flush=True)
