@@ -51,6 +51,22 @@
     93696,
     "a20e4824a96e2ecb9c8689c4b454dba26ac195f0a47981399b453dc3eba43775"
   ],
+  "giga-v3-decoder.onnx": [
+    3331651,
+    "5d1cfef155d8e07f213bd2f3229b5f6c5c29355c7fa5c1b9eb62cb1925725254"
+  ],
+  "giga-v3-encoder.int8.onnx": [
+    224570814,
+    "0ec54e5f130a91c0f228d21795ede10b31c992a1f73e45dcd827e843a71a9b50"
+  ],
+  "giga-v3-joiner.onnx": [
+    1440448,
+    "fd1d02f45c2ad3d6b67cc149811ad794ab4b020ed49a0a9e2790a8619d1cddd8"
+  ],
+  "giga-v3-tokens.txt": [
+    196,
+    "17cc514451bcceac9c280068c71502f8448f99e9fb1456b8d0761651fd0392f2"
+  ],
   "joiner.int8.onnx": [
     259417,
     "93f2e1d12b78d53e7802f1606488c14bb3d764b15fadf5ef6c022f6ba1fa40f7"

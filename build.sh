@@ -3,7 +3,7 @@
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "$0")" && pwd -P)"
 cd -- "$ROOT"
-VERSION="${KIWI_VERSION:-0.2.0-alpha}"
+VERSION="${KIWI_VERSION:-0.3.0}"
 RELEASE="${KIWI_RELEASE_DIR:-$ROOT/../release}"
 mkdir -p -- "$RELEASE"
 RELEASE="$(cd -- "$RELEASE" && pwd -P)"

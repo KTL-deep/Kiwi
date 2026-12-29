@@ -11,7 +11,7 @@ import zipfile
 ROOT=Path(__file__).resolve().parent
 PYTHON_SHA='009d6bf7e3b2ddca3d784fa09f90fe54336d5b60f0e0f305c37f400bf83cfd3b'
 QT_FILES={'__init__.py','QtCore.pyd','QtGui.pyd','QtWidgets.pyd','QtSvg.pyd','Qt6Core.dll','Qt6Gui.dll','Qt6Widgets.dll','Qt6Svg.dll','pyside6.abi3.dll','qwindows.dll','qoffscreen.dll','qsvg.dll','qico.dll','qsvgicon.dll','qmodernwindowsstyle.dll','qt.conf'}
-APP_FILES=['main.py','engine.py','audio.py','storage.py','model_integrity.py','model_manifest.json','kiwi.ico','logo.svg','README.md','RESEARCH.md','NOTICE.md','LGPL-3','GPL-3','requirements-win-lock.txt','wheel-manifest.json','BUILD.md','control-check-dark.svg','control-check-light.svg','control-chevron-down-dark.svg','control-chevron-down-light.svg','control-chevron-up-dark.svg','control-chevron-up-light.svg']
+APP_FILES=['main.py','engine.py','audio.py','storage.py','model_integrity.py','model_manifest.json','review_asr.py','review_ui.py','kiwi.ico','logo.svg','README.md','RESEARCH.md','NOTICE.md','LGPL-3','GPL-3','requirements-win-lock.txt','wheel-manifest.json','BUILD.md','control-check-dark.svg','control-check-light.svg','control-chevron-down-dark.svg','control-chevron-down-light.svg','control-chevron-up-dark.svg','control-chevron-up-light.svg']
 
 
 def digest(path):

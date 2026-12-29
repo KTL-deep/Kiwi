@@ -23,8 +23,9 @@ from PySide6.QtGui import *
 from PySide6.QtCore import *
 from engine import *
 from audio import Recorder, Player, windows, is_call, MIC_DISABLED
+from review_ui import ReviewDialog, checked_items, time_label
 
-VERSION = "0.2.0-alpha"
+VERSION = "0.3.0"
 
 
 def button(text, slot, name=""):
@@ -490,7 +491,10 @@ class App(QWidget):
         self.jumpBtn = button("К последней реплике", self.jump_to_last, "quiet")
         self.jumpBtn.setAccessibleName("К последней реплике")
         self.jumpBtn.setToolTip("Прокрутить к последней реплике")
-        v.addLayout(row(self.tabs,None,self.jumpBtn))
+        self.reviewBtn=button("Сверить речь",self.review_recording,"quiet")
+        self.reviewBtn.setAccessibleName("Сверка распознавания")
+        self.reviewBtn.setToolTip("Сравнить расшифровку с другой локальной моделью")
+        v.addLayout(row(self.tabs,None,self.reviewBtn,self.jumpBtn))
         line=QFrame()
         line.setObjectName("divider")
         line.setFixedHeight(1)
@@ -594,6 +598,7 @@ class App(QWidget):
         for label in (self.micLabel,self.appLabel):
             label.setFixedWidth(112 if compact else 132)
         self.jumpBtn.setText("Конец" if compact else "К последней реплике")
+        self.reviewBtn.setText("Сверка" if compact else "Сверить речь")
         self.mini.setText("" if compact else "Мини-режим")
         self.reprocessBtn.setText("" if compact else "Повторить обработку")
         if compact != self._compact_layout:
@@ -740,6 +745,10 @@ class App(QWidget):
             QFrame#composer QLineEdit:focus{{border-bottom:1px solid {self.accent}}}
             QListWidget,QTextBrowser{{border:none;outline:none}}
             QListWidget::item{{padding:0px}}
+            QListWidget#reviewIssues{{background:{bg};border:1px solid {stroke};border-radius:7px;padding:4px}}
+            QListWidget#reviewIssues::item{{padding:5px 8px;border-radius:4px}}
+            QListWidget#reviewIssues::item:hover{{background:{hover}}}
+            QListWidget#reviewIssues::item:selected{{background:{soft};color:{self.accentText}}}
             QTabBar::tab{{padding:8px 12px;border-bottom:2px solid transparent;
                          font-size:14px;color:{muted}}}
             QTabBar::tab:selected{{color:{self.accentText};border-bottom:2px solid {self.accent};font-weight:600}}
@@ -856,6 +865,62 @@ class App(QWidget):
                 lambda: download(FILES[:3], self.job_progress),
                 lambda _: self.message("Готово · нажмите «Новая запись»"),
             )
+
+    def _asr_selector(self, config):
+        """Explicit optional offline engine choice; never downloads on change."""
+        choice=QComboBox()
+        choice.setAccessibleName('Модель распознавания речи')
+        choice.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        choice.setMinimumContentsLength(12)
+        choice.addItem('Zipformer · стандартная',ASR_STANDARD)
+        choice.addItem('GigaAM v3 · экспериментальная',ASR_GIGA)
+        choice.setCurrentIndex(max(0,choice.findData(asr_engine(config))))
+        info=QLabel()
+        info.setWordWrap(True);info.setObjectName('mutedSmall')
+        def describe(*_):
+            if choice.currentData()==ASR_GIGA:
+                state='Модель загружена и проверена.' if giga_ready() else 'Требуется отдельная загрузка (~229 МБ).'
+                info.setText('Лучше на части чистых и сложных записей, но может хуже распознавать тихую речь и шум. '
+                             'После загрузки работает локально. '+state)
+            else:
+                info.setText('Обычная локальная модель. Рекомендуется по умолчанию, в том числе для тихой речи и шума.')
+        choice.currentIndexChanged.connect(describe);describe()
+        return choice,info
+
+    def _save_settings(self,c):
+        try:write(ROOT/'settings.json',c)
+        except (OSError,ValueError) as exc:
+            self.message('Не удалось сохранить настройки · '+str(exc));return False
+        self.conf=c;self.theme();self.render()
+        return True
+
+    def _download_giga(self,activate_settings=None,*,review_only=False):
+        """Opt-in model installation; do not capture/reprocess during download.
+
+        Only a completed integrity check can activate a requested new default.
+        A meeting-specific download never auto-starts processing or changes
+        settings. A failed/interrupted download leaves the prior state intact.
+        """
+        if self.busy or self.rec:
+            self.message('Завершите запись или текущую операцию перед загрузкой модели.');return
+        purpose=('После успешной проверки модель станет выбранной по умолчанию.' if activate_settings is not None
+                 else 'После загрузки снова нажмите «Сверить речь»; сверка сама не начнётся.' if review_only
+                 else 'После загрузки повторно выберите модель для этой записи; обработка сама не начнётся.')
+        if QMessageBox.question(self,'Загрузка GigaAM v3',
+            'Загрузить экспериментальную русскую модель (~229 МБ)?\n'
+            'Стандартная модель и существующие записи сохраняются.\n'+purpose,
+            QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:
+            return
+        def job():
+            download(GIGA_FILES,self.job_progress)
+            self.job_progress('Проверка модели GigaAM v3…')
+            if not giga_ready(force=True):raise ValueError('Модель GigaAM не прошла проверку. Выбор не изменён.')
+        def finish(_):
+            if activate_settings is not None:
+                if self._save_settings(activate_settings):self.message('GigaAM v3 готова · выбрана в настройках.')
+            elif review_only:self.message('GigaAM v3 готова. Снова нажмите «Сверить речь».')
+            else:self.message('GigaAM v3 готова. Для обработки снова выберите её в меню записи.')
+        self.worker(job,finish)
 
     def history(self):
         self.list.clear()
@@ -1010,6 +1075,8 @@ class App(QWidget):
             meta.append("Предварительная расшифровка")
         elif pending:
             meta.append("Обработка ещё не завершена")
+        if not active and d.get('rows') and d.get('asr_engine') in (ASR_STANDARD,ASR_GIGA):
+            meta.append('GigaAM v3' if d['asr_engine']==ASR_GIGA else 'Zipformer')
         self.meta.setText("    ·    ".join(meta))
         self.meta.setVisible(bool(meta))
         if error and not self.info.text() and not active and not self.busy:
@@ -1035,6 +1102,8 @@ class App(QWidget):
         self.noteBar.setVisible(active and not stopping)
         self.pauseBtn.setEnabled(not stopping)
         self.jumpBtn.setVisible(tab == 0 and bool(d))
+        self.reviewBtn.setVisible(tab==0 and self._review_eligible())
+        self.reviewBtn.setEnabled(not self.busy and not active)
         self.playBar.setVisible(
             bool(self.folder and (self.folder / "play.wav").exists() and not active)
         )
@@ -1109,7 +1178,7 @@ class App(QWidget):
                 index=int(op.split(":",1)[1]);timing=d.get("row_timing",[])
                 if not isinstance(timing,list):timing=[]
                 if index<len(timing) and isinstance(timing[index],dict) and timing[index].get("overlap"):
-                    speaker+=f'<br><small style="color:{self.muted}">Перекрытие голосов · спикер условный</small>'
+                    speaker+=f'<br><small style="color:{self.muted}">Возможное перекрытие голосов · спикер условный</small>'
             text=a(op,x,self.fg)
             if self._compact_layout:
                 out+=f'<tr{style}>{time_cell}{dot_cell}<td style="font-size:14px">{speaker}<br>{text}</td></tr>'
@@ -1124,7 +1193,162 @@ class App(QWidget):
             out+=f'<p style="color:{self.muted};font-size:12px">Новые реплики появятся здесь</p>'
         self._render_document(out,tab,active)
 
-    def link(self, url):
+    def _review_eligible(self):
+        d=self.data
+        return bool(self.folder and d.get('rows') and has_raw(self.folder) and
+                    not self.rec and not d.get('pending') and
+                    d.get('recording_state',d.get('status','completed'))=='completed')
+
+    def _review_has_timing(self):
+        rows=self.data.get('rows');timing=self.data.get('row_timing')
+        return isinstance(rows,list) and isinstance(timing,list) and bool(rows) and len(rows)==len(timing)
+
+    def _review_check(self,folder,report):
+        import review_asr
+        if folder!=self.folder or self.busy or not self._review_eligible():
+            raise ValueError('Активная запись изменилась или недоступна.')
+        if not self._review_has_timing():raise ValueError('Нет временных границ реплик для сверки.')
+        rows=self.data.get('rows',[])
+        items=checked_items(report,rows)
+        if (folder/'review.json').is_symlink():raise ValueError('Файл сверки недоступен: символическая ссылка.')
+        timing=self.data.get('row_timing',[])
+        for item in items:
+            raw=folder/('mic.raw' if item['channel']=='mic' else 'app.raw')
+            if raw.is_symlink() or not raw.is_file() or item['end']>raw.stat().st_size//2/16000+.10:
+                raise ValueError('Фрагмент выходит за границы локальной аудиодорожки.')
+            if isinstance(timing,list) and len(timing)==len(rows):
+                for i in item['row_indices']:
+                    meta=timing[i]
+                    if isinstance(meta,dict) and meta.get('channel') not in (None,item['channel']):
+                        raise ValueError('Канал фрагмента не совпадает с исходной репликой.')
+            primary=' '.join(str(rows[i][2]) for i in item['row_indices'])
+            if ' '.join(primary.split())!=' '.join(item['primary'].split()):
+                raise ValueError('Исходные реплики расхождения не совпадают с расшифровкой.')
+        if not review_asr.review_valid(folder,self.data,report):
+            raise ValueError('Расшифровка или дорожки изменились. Выполните сверку заново.')
+        return items
+
+    @staticmethod
+    def _asr_label(value):
+        return 'GigaAM v3' if value==ASR_GIGA else 'Zipformer'
+
+    def review_recording(self):
+        if self.busy or not self._review_eligible():return
+        if not self._review_has_timing():
+            self.message('Для сверки нужны временные границы реплик. Повторите обработку записи с сохранением прежней версии.');return
+        folder=self.folder
+        path=folder/'review.json'
+        if path.is_symlink():self.message('Файл сверки недоступен: символическая ссылка.');return
+        if path.exists():
+            try:
+                report=read(path)
+                self._review_check(folder,report)
+            except (OSError,ValueError,TypeError,UnicodeError):
+                self.message('Предыдущая сверка устарела или повреждена. Исходная запись сохранена.')
+            else:
+                self._show_review(folder,report);return
+        self._start_review()
+
+    def _start_review(self, *, expanded=False, previous_report=None):
+        import review_asr
+        if self.busy or not self._review_eligible():return
+        if not self._review_has_timing():
+            self.message('Для сверки нужны временные границы реплик. Повторите обработку записи с сохранением прежней версии.');return
+        folder=self.folder;source=deepcopy(self.data)
+        if previous_report is not None:
+            try:self._review_check(folder,previous_report)
+            except (OSError,ValueError,TypeError,UnicodeError) as exc:self.message(str(exc));return
+        if expanded:
+            stats=previous_report.get('stats',{}) if isinstance(previous_report,dict) else {}
+            skipped=stats.get('skipped_rows',0) if isinstance(stats,dict) else 0
+            if (previous_report is None or previous_report.get('expanded') is True or
+                    type(skipped) is not int or skipped<=0):return
+        alternate=review_asr.alternate_engine(source)
+        primary=ASR_GIGA if alternate==ASR_STANDARD else ASR_STANDARD
+        if alternate==ASR_GIGA and not giga_ready():
+            self._download_giga(review_only=True);return
+        if not ready():
+            self.message('Стандартная локальная модель отсутствует или повреждена. Загрузите проверенные файлы перед сверкой.');return
+        purpose=('Расширенная сверка до 10 минут аудио и 128 фрагментов может занять больше времени. '
+                 'До успешного завершения предыдущий результат сохранится.\n' if expanded else '')
+        if QMessageBox.question(self,'Сверка распознавания',
+            purpose+'Сравнить '+self._asr_label(primary)+' с '+self._asr_label(alternate)+' локально?\n'
+            'Обработка может занять время. Слова и числа могут различаться в обеих моделях. '
+            'Сверка не меняет текст, саммари, настройки и не отправляет аудио.',
+            QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
+        self.player.stop()
+        def finish(report):
+            items=self._review_check(folder,report)
+            report=deepcopy(report);report['expanded']=bool(expanded)
+            ignored=set()
+            if (previous_report is not None and report.get('source_signature') and
+                    previous_report.get('source_signature')==report['source_signature']):
+                raw_ignored=previous_report.get('ignored_ids',[])
+                if isinstance(raw_ignored,list):ignored={x for x in raw_ignored if isinstance(x,str)}
+            report['ignored_ids']=sorted(ignored&{x['id'] for x in items})
+            write(folder/'review.json',report)
+            self.message('Сверка готова · расшифровка не изменена')
+            self._show_review(folder,report)
+        def job():
+            event=self._cancel_event
+            try:
+                budget=dict(max_audio_seconds=600,max_windows=128) if expanded else {}
+                return review_asr.run_review(folder,source,self.job_progress,
+                    cancelled=lambda: bool(event and event.is_set()),**budget)
+            except getattr(review_asr,'ReviewCancelled',OperationCancelled) as exc:
+                raise OperationCancelled() from exc
+        self.worker(job,finish)
+
+    def _show_review(self,folder,report):
+        try:items=self._review_check(folder,report)
+        except (OSError,ValueError,TypeError,UnicodeError) as exc:self.message(str(exc));return
+        ids={x['id'] for x in items}
+        raw_ignored=report.get('ignored_ids',[])
+        ignored={x for x in raw_ignored if isinstance(x,str) and x in ids} if isinstance(raw_ignored,list) else set()
+        def ignore(issue_id,should_ignore):
+            current_items=self._review_check(folder,report)
+            if issue_id not in {x['id'] for x in current_items}:raise ValueError('Фрагмент устарел.')
+            changed=set(ignored)
+            if should_ignore:changed.add(issue_id)
+            else:changed.discard(issue_id)
+            staged=deepcopy(report);staged['ignored_ids']=sorted(changed)
+            write(folder/'review.json',staged)
+            ignored.clear();ignored.update(changed);report.update(staged)
+        dlg=ReviewDialog(self,items,ignored,(folder/'play.wav').is_file(),
+            self._asr_label(report.get('primary_engine')),self._asr_label(report.get('alternate_engine')),ignore,
+            report.get('stats'),expanded=report.get('expanded') is True)
+        if dlg.exec()!=QDialog.Accepted or not dlg.action:return
+        action,issue_id=dlg.action
+        if action in ('repeat','expand'):
+            self._start_review(expanded=action=='expand',previous_report=report);return
+        try:
+            items=self._review_check(folder,report)
+            item=next((x for x in items if x['id']==issue_id),None)
+            if item is None:raise ValueError('Фрагмент устарел.')
+        except (OSError,ValueError,TypeError,UnicodeError) as exc:self.message(str(exc));return
+        if action=='play':
+            if (folder/'play.wav').is_file():self.seek(item['start'])
+            else:self.message('Аудиофайл для воспроизведения недоступен.')
+        elif action=='edit':
+            indices=item['row_indices'];index=indices[0]
+            if len(indices)>1:
+                d,l=dialog('Выберите реплику',self)
+                info=QLabel('Фрагмент включает несколько реплик. Выберите одну для ручного изменения.');info.setWordWrap(True);l.addRow(info)
+                choice=QComboBox();choice.setAccessibleName('Реплика для ручного исправления')
+                for i in indices:
+                    t,s,x=self.data['rows'][i]
+                    choice.addItem(f'{time_label(t)} · {s} · {str(x)[:48]}',i)
+                l.addRow(choice)
+                if not accept(d,l,'Редактировать'):return
+                index=choice.currentData()
+            try:self._review_check(folder,report)
+            except (OSError,ValueError,TypeError,UnicodeError) as exc:self.message(str(exc));return
+            before=deepcopy(self.data.get('rows',[]))
+            self.link(QUrl('edit:'+str(index)),preserve_summary=True)
+            if self.data.get('rows')!=before:
+                self.message('Правка сохранена вместе с предыдущей версией. Для актуальных расхождений выполните сверку заново.')
+
+    def link(self, url, *, preserve_summary=False):
         typ, arg = url.toString().split(":", 1)
         if typ == "time":
             t = 0
@@ -1153,8 +1377,9 @@ class App(QWidget):
             old=deepcopy(self.data)
             try:
                 revision=save_revision(self.folder,old)
+                if preserve_summary and not revision:raise OSError('Предыдущая версия не сохранена')
                 if revision:self.data.setdefault('revisions',[]).append(revision)
-            except OSError as exc:
+            except (OSError,ValueError) as exc:
                 self.message('Не удалось сохранить предыдущую версию · '+str(exc));return
             for j,r in enumerate(arr):
                 if (allrows.isChecked() and r[1]==s) or j==i:r[1]=updated_name
@@ -1165,7 +1390,9 @@ class App(QWidget):
                 if isinstance(timing,list) and len(timing)==len(arr):
                     for row,meta in zip(arr,timing):
                         if isinstance(meta,dict):meta.update(speaker=row[1],text=row[2])
-            if self.data.pop('summary',None):self.data['summary_stale']=True
+            if self.data.get('summary'):
+                self.data['summary_stale']=True
+                if not preserve_summary:self.data.pop('summary',None)
             if not self.save():self.data=old
             self.history()
             self.render()
@@ -1282,16 +1509,34 @@ class App(QWidget):
     def reprocess(self):
         if self.rec or self.busy or not self.folder or not has_raw(self.folder):return
         if not ready():self.setup();return
-        if QMessageBox.question(self,'Обработка записи',
-            'Повторно обработать сохранённые дорожки? Предыдущая расшифровка и саммари будут сохранены в истории версий.')!=QMessageBox.Yes:return
-        self.process(explicit=True)
+        d,l=dialog('Обработка записи',self)
+        intro=QLabel('Выберите модель для этой записи. Предыдущая расшифровка и саммари будут сохранены в истории версий.')
+        intro.setWordWrap(True);l.addRow(intro)
+        config=dict(self.conf)
+        if self.data.get('asr_engine') in (ASR_STANDARD,ASR_GIGA):config['asr_engine']=self.data['asr_engine']
+        choice,info=self._asr_selector(config)
+        l.addRow('Распознавание речи',choice);l.addRow(info)
+        if not accept(d,l,'Обработать'):return
+        selected=choice.currentData()
+        if selected==ASR_GIGA and not giga_ready():
+            self._download_giga();return
+        self.process(explicit=True,selected_asr=selected)
 
-    def process(self,explicit=False):
+    def process(self,explicit=False,selected_asr=None):
         if self.rec or self.busy or not self.folder or not has_raw(self.folder):return
         if not ready():self.message('Модель отсутствует или повреждена. Проверьте загрузку моделей.');return
         if self.data.get('transcript_edited') and not explicit:
             self.message('Расшифровка редактировалась. Для повторной обработки подтвердите сохранение предыдущей версии.');return
         p=self.folder;previous=deepcopy(self.data);config=deepcopy(self.conf)
+        if selected_asr is not None:
+            if selected_asr not in (ASR_STANDARD,ASR_GIGA):
+                self.message('Неизвестная модель распознавания. Выберите модель в меню записи.');return
+            config['asr_engine']=selected_asr
+        actual_asr=asr_engine(config)
+        config['asr_engine']=actual_asr
+        if actual_asr==ASR_GIGA and not giga_ready():
+            self.message('GigaAM v3 отсутствует или повреждена. Дорожки сохранены. '
+                         'Откройте «Завершить обработку» или «Повторить обработку», выберите модель и подтвердите загрузку.');return
         try:
             revision=save_revision(p,previous)
             if revision:self.data.setdefault('revisions',[]).append(revision)
@@ -1310,6 +1555,7 @@ class App(QWidget):
             else:
                 new['rows']=rows
                 new['row_timing']=timing
+                if rows:new['asr_engine']=actual_asr
                 new.update(recording_state='completed',pending=False,transcript_edited=False)
                 new.pop('recovery_error',None)
                 if new.pop('summary',None):new['summary_stale']=True
@@ -1577,6 +1823,7 @@ class App(QWidget):
         words = QPlainTextEdit(c.get("dict", ""))
         words.setPlaceholderText("гип=ГИП\nревит=Revit")
         words.setMaximumHeight(90)
+        model_choice,model_info=self._asr_selector(c)
         cloud = QCheckBox("Облачное саммари вместо локального")
         cloud.setChecked(c.get("remote", False))
         for label, w in [
@@ -1588,6 +1835,8 @@ class App(QWidget):
             ("Словарь", words),
         ]:
             l.addRow(label, w)
+        l.addRow("Распознавание речи",model_choice)
+        l.addRow(model_info)
         l.addRow(cloud)
         l.addRow(QLabel("Ctrl+Alt+R — запись    Ctrl+Alt+B — закладка"))
         l.addRow(
@@ -1625,13 +1874,11 @@ class App(QWidget):
                 remote=cloud.isChecked(),
                 speakers=speakers.value() or -1,
                 dict=words.toPlainText(),
+                asr_engine=model_choice.currentData(),
             )
-            try:write(ROOT/'settings.json',c)
-            except (OSError,ValueError) as exc:
-                self.message('Не удалось сохранить настройки · '+str(exc));return
-            self.conf=c
-            self.theme()
-            self.render()
+            if c['asr_engine']==ASR_GIGA and not giga_ready():
+                self._download_giga(activate_settings=c);return
+            self._save_settings(c)
 
     def compact(self):
         self.floating.show()

@@ -99,6 +99,7 @@ _SETTINGS_VALIDATORS = {
     'remote': lambda x: type(x) is bool,
     'url': lambda x: isinstance(x, str) and len(x) <= 2048,
     'model': lambda x: isinstance(x, str) and len(x) <= 250,
+    'asr_engine': lambda x: isinstance(x, str) and x in ('zipformer','gigaam_v3'),
 }
 
 
