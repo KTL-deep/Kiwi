@@ -1,5 +1,5 @@
 """Native entry-point and real 0.3.0→0.4.0 Setup upgrade on disposable CI."""
-import hashlib,json,os,pathlib,subprocess,sys,time,winreg
+import hashlib,json,os,pathlib,re,subprocess,sys,time,winreg
 import psutil
 
 work=pathlib.Path(sys.argv[1]).resolve()
@@ -14,14 +14,28 @@ def sha(p):
     with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
 
 
-def manifest(root, skip_generated=False):
-    found={}
-    for p in root.rglob('*'):
-        if not p.is_file():continue
-        rel=p.relative_to(root)
-        if skip_generated and '__pycache__' in rel.parts and p.suffix=='.pyc':continue
-        found[rel.as_posix()]=sha(p)
-    return found
+def manifest(root):
+    return {p.relative_to(root).as_posix():sha(p) for p in root.rglob('*') if p.is_file()}
+
+
+def verify_payload_hashes(actual,expected):
+    """Compare every shipped hash, including .pyc already present in wheels.
+
+    An in-place upgrade can leave ordinary interpreter-generated caches from
+    the earlier launch. Allow only *additional* CPython 3.11 cache files whose
+    exact source path is shipped. Never remove a shipped path from comparison.
+    """
+    missing=set(expected)-set(actual)
+    changed={name for name in set(expected)&set(actual) if expected[name]!=actual[name]}
+    assert not missing and not changed,(sorted(missing),sorted(changed))
+    extras=set(actual)-set(expected)
+    for name in extras:
+        path=pathlib.PurePosixPath(name)
+        match=re.fullmatch(r'(.+)\.cpython-311(?:\.opt-[12])?\.pyc',path.name)
+        assert path.parts[0]=='runtime' and path.parent.name=='__pycache__' and match,name
+        source=(path.parent.parent/(match.group(1)+'.py')).as_posix()
+        assert source in expected,('Unexpected cache for absent source',name)
+    return len(expected),len(extras)
 
 
 def prepare(root):
@@ -122,11 +136,11 @@ if not portable_only:
     old_settings=(root/'settings.json').read_bytes()
     launch(install,root,meeting,'0.3.0')
     install_setup(work/'release'/'Kiwi-Setup-0.4.0.exe','0.4.0')
-    actual=manifest(install,skip_generated=True)
+    actual=manifest(install)
     assert actual.pop('Uninstall.exe')
     expected=manifest(work/'verify-setup')
     assert expected.pop('Uninstall.exe')
-    assert actual==expected,(set(actual)-set(expected),set(expected)-set(actual))
+    print('Upgrade payload:',verify_payload_hashes(actual,expected),'shipped files / generated caches',flush=True)
     assert manifest(meeting)==preserved and (root/'settings.json').read_bytes()==old_settings
     launch(install,root,meeting,'0.4.0')
     launch(install,root,meeting,'0.4.0')
