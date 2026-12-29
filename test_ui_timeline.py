@@ -2,6 +2,7 @@
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch, Mock
@@ -175,15 +176,22 @@ class TimelineUI(unittest.TestCase):
         self.w.jumpBtn.click()
         self.assertEqual(bar.value(),bar.maximum())
 
+    def wait_search(self):
+        deadline=time.monotonic()+5
+        while self.w._search_pending and time.monotonic()<deadline:
+            self.app.processEvents();time.sleep(.01)
+        self.assertFalse(self.w._search_pending,"Search did not finish")
+
     def test_search_meeting_text_and_notes(self):
         self.w.find.setText("Собрать перечень")
-        self.app.processEvents()
+        self.wait_search()
         self.assertTrue(any(self.w.list.item(i).data(main.Qt.UserRole)==self.case
                             for i in range(self.w.list.count())))
         self.w.find.setText("актуальная фраза 9271")
-        self.app.processEvents()
+        self.wait_search()
         self.assertEqual(self.w.list.count(),0)
         self.w.find.setText("Согласования")
+        self.wait_search()
         self.assertTrue(any(self.w.list.item(i).data(main.Qt.UserRole)==self.case
                             for i in range(self.w.list.count())))
 

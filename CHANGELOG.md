@@ -1,5 +1,16 @@
 # Changes / Изменения
 
+## 0.4.0
+
+- Organize records in folders, search in the workspace, open/restore deleted recordings safely through Trash, and use compact/focus views.
+- Dedicated double-click actions for meeting titles, speaker labels, and transcript text; explicit renaming for all matching rows in the current meeting with prior revisions preserved.
+- More compact playback rate controls, visual pause control, recording mini-view with waveform and safe stop, responsive theme settings and 15 color presets.
+- Reusable local summary templates with versioned CRUD, protected built-in templates, provenance saved with a generated protocol, and explicit local-only evidence selection.
+- Cloud summary is archived from the active code and settings interface. Valid prior configuration is read without rewrites, old endpoint/credential fields are excluded from active settings, actual remote requests fail closed. Local Qwen and deterministic grounded selection remain supported.
+- Persist explicitly chosen speaker names locally in recency order; suggestions never identify or assign a voice across meetings.
+- In the first processed transcript, clear isolated Russian self-introductions can assign a generic application speaker name. Ambiguous address/reply, overlap and contradictory names only suggest review or remain unnamed. Evidence includes exact quote and timestamp; no voice identification, no automatic replacement of existing manual names, and original words/recordings are preserved.
+- Additional regression and real synthetic audio checks for legacy data, local templates, speaker naming and archive/installer/Portable upgrades. Unsigned Windows binaries: real physical mic/RDP/Bluetooth and two-hour real speech remain unverified.
+
 ## 0.3.0
 
 - Noise-relative acoustic evidence before recognition; quiet speech supported without modifying original recording.

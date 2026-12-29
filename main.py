@@ -1,8 +1,9 @@
-import os, sys, traceback, threading, math, datetime, html, uuid
+import os, sys, traceback, threading, math, datetime, html, uuid, re
 from collections import deque
 from pathlib import Path
 from copy import deepcopy
-from storage import load_settings, reconcile_recordings, raw_duration, has_raw, save_revision, RECOVERABLE, OperationCancelled
+from storage import (load_settings, reconcile_recordings, raw_duration, has_raw, save_revision, RECOVERABLE, OperationCancelled,
+                     is_completed_meeting, completed_recording, move_recording_to_trash, trashed_recordings, restore_recording)
 
 if sys.platform == "win32":
     import ctypes
@@ -24,8 +25,10 @@ from PySide6.QtCore import *
 from engine import *
 from audio import Recorder, Player, windows, is_call, MIC_DISABLED
 from review_ui import ReviewDialog, checked_items, time_label
+from folder_storage import FolderStore, FolderError
+from folder_ui import FolderPanel
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 
 def button(text, slot, name=""):
@@ -172,19 +175,49 @@ class Dots(QWidget):
                               diameter / 2, diameter / 2)
 
 
-class Floating(Dots):
-    def __init__(self, parent):
+class Floating(QWidget):
+    """Minimal mini recorder: measured waveform, draft note and Stop only."""
+    def __init__(self,parent):
         super().__init__(parent)
-        self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
-        self.setFixedSize(330, 50)
-        self.setToolTip("Запись Kiwi · двойной щелчок — открыть")
-        self.setAccessibleName("Индикатор записи Kiwi")
+        self.setWindowFlags(Qt.Tool|Qt.FramelessWindowHint|Qt.WindowStaysOnTopHint)
+        self.setObjectName("floatingPanel");self.setAttribute(Qt.WA_StyledBackground,True)
+        self.setAccessibleName("Мини-режим записи Kiwi")
+        self.resize(430,54);self.setMinimumSize(300,54);self.setMaximumHeight(54)
+        layout=QHBoxLayout(self);layout.setContentsMargins(8,7,8,7);layout.setSpacing(8)
+        self.wave=Dots(self);self.wave.setMinimumWidth(75);self.wave.setMaximumWidth(110)
+        self.wave.setFixedHeight(31);self.wave.setAccessibleName("Уровень звука записи")
+        self.wave.setToolTip("Двойной щелчок — открыть основное окно")
+        self.wave.installEventFilter(self)
+        self.entry=QLineEdit();self.entry.setPlaceholderText("Заметка · Enter")
+        self.entry.setAccessibleName("Быстрая заметка в мини-режиме")
+        self.entry.returnPressed.connect(parent.note)
+        self.stopBtn=button("",parent.stop,"go");self.stopBtn.setObjectName("miniStop")
+        self.stopBtn.setAccessibleName("Завершить запись");self.stopBtn.setToolTip("Завершить запись")
+        self.stopBtn.setFixedSize(38,36)
+        layout.addWidget(self.wave);layout.addWidget(self.entry,1);layout.addWidget(self.stopBtn)
+        self._drag_origin=None
 
-    def mousePressEvent(self, e):
-        self.windowHandle().startSystemMove()
+    @property
+    def samples(self):return self.wave.samples
+    def push(self,level):self.wave.push(level)
+    def clear(self):self.wave.clear()
 
-    def mouseDoubleClickEvent(self, e):
-        self.parent().restore()
+    def eventFilter(self,obj,event):
+        if obj is self.wave:
+            if event.type()==QEvent.MouseButtonDblClick and event.button()==Qt.LeftButton:
+                self._drag_origin=None;self.parent().restore();return True
+            if event.type()==QEvent.MouseButtonPress and event.button()==Qt.LeftButton:
+                self._drag_origin=event.globalPosition();return True
+            if event.type()==QEvent.MouseMove and self._drag_origin is not None and event.buttons() & Qt.LeftButton:
+                if (event.globalPosition()-self._drag_origin).manhattanLength()>QApplication.startDragDistance():
+                    self._drag_origin=None
+                    if self.windowHandle():self.windowHandle().startSystemMove()
+                return True
+            if event.type()==QEvent.MouseButtonRelease:self._drag_origin=None;return True
+        return super().eventFilter(obj,event)
+
+    def closeEvent(self,event):
+        event.ignore();self.parent().restore()
 
 
 def measured_levels(rec):
@@ -203,15 +236,33 @@ def measured_levels(rec):
     return tuple(out)
 
 
+def _gear_path():
+    # Symmetric six-tooth outline, centered on the same 24 px grid as all icons.
+    points=[]
+    for tooth in range(6):
+        for offset,radius in ((-30,7.6),(-16,7.6),(-12,10.0),(12,10.0),(16,7.6)):
+            angle=math.radians(tooth*60+offset-90)
+            points.append(f'{12+radius*math.cos(angle):.3f},{12+radius*math.sin(angle):.3f}')
+    return '<path d="M'+' L'.join(points)+'Z"/><circle cx="12" cy="12" r="3.15"/>'
+
+
+def accent_swatch(color,border):
+    pix=QPixmap(44,44);pix.setDevicePixelRatio(2);pix.fill(Qt.transparent)
+    p=QPainter(pix);p.setRenderHint(QPainter.Antialiasing)
+    p.setBrush(QColor(color));p.setPen(QPen(QColor(border),1.0));p.drawRoundedRect(QRectF(2,2,18,18),4,4);p.end()
+    return QIcon(pix)
+
+
 def ui_icon(name, color):
     paths = {
         "search": '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/>',
         "plus": '<path d="M12 5v14M5 12h14"/>',
-        "settings": '<circle cx="12" cy="12" r="3"/><path d="m9 3-.8 2.5-2.1 1-2.5-.6-1.6 2.8 1.8 1.8v3l-1.8 1.8 1.6 2.8 2.5-.6 2.1 1 .8 2.5h3l.8-2.5 2.1-1 2.5.6 1.6-2.8-1.8-1.8v-3l1.8-1.8-1.6-2.8-2.5.6-2.1-1L12 3z"/>',
+        "settings": _gear_path(),
+        "trash": '<path d="M3 6h18M9 6V3h6v3M5 6l1 14h12l1-14M10 10v6m4-6v6"/>',
         "edit": '<path d="m4 20 4-.8L20 7l-4-4L4 15zM13 6l4 4"/>',
         "mini": '<rect x="3" y="4" width="18" height="16" rx="2"/><rect x="12" y="12" width="7" height="5" rx="1"/>',
         "download": '<path d="M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4"/>',
-        "pause": '<path d="M8 5v14M16 5v14"/>',
+        "pause": '<rect x="6" y="4" width="4" height="16" rx="1.6" fill="currentColor" stroke="none"/><rect x="14" y="4" width="4" height="16" rx="1.6" fill="currentColor" stroke="none"/>',
         "stop": '<rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor"/>',
         "play": '<path d="m7 4 14 8-14 8z" fill="currentColor"/>',
         "down": '<path d="M12 4v13m-5-5 5 5 5-5M4 21h16"/>',
@@ -228,6 +279,122 @@ def ui_icon(name, color):
     return QIcon(pix)
 
 
+SPEAKER_LIGHT=("#126b54","#244ea3","#a63a48","#7544a5","#8c5a09","#0b637a","#7c5639","#8b386e","#365c30","#355d8f","#955021","#544293","#0f686a","#74443e","#485a63")
+SPEAKER_DARK=("#74c9a6","#9bb8f4","#f2a0a7","#c9a7f2","#e9c681","#85d2e4","#d1ad8d","#e9a9d0","#a9c88a","#adc8e6","#f0b080","#b9b0f4","#78cacb","#dda39d","#b7c7d0")
+
+
+def speaker_ids(data):
+    """Stable per-row speaker identities; names are mutable presentation only.
+
+    Legacy meetings derive IDs by first occurrence, and save them only on an
+    actual edit. Fresh ASR stores grouped identities before automatic naming.
+    """
+    rows=data.get('rows',[]);timing=data.get('row_timing',[]);old=data.get('speaker_ids')
+    if isinstance(old,list) and len(old)==len(rows) and all(isinstance(x,str) and re.fullmatch(r's[1-9]\d{0,6}',x) for x in old):return list(old)
+    groups={};result=[]
+    for i,row in enumerate(rows):
+        name=str(row[1]);meta=timing[i] if isinstance(timing,list) and i<len(timing) and isinstance(timing[i],dict) else {}
+        key=(meta.get('channel') or ('mic' if name=='Вы' else 'app'),name)
+        if key not in groups:groups[key]='s'+str(len(groups)+1)
+        result.append(groups[key])
+    return result
+
+
+def search_terms(query):
+    return tuple(dict.fromkeys(x for x in query.casefold().split() if x))
+
+
+def search_pattern(query):
+    terms=search_terms(query)
+    return re.compile('|'.join(re.escape(x) for x in sorted(terms,key=len,reverse=True)),re.IGNORECASE) if terms else None
+
+
+def highlighted_text(value,pattern,bg,fg):
+    text=str(value)
+    def escape(x):return html.escape(x).replace('\n','<br>')
+    if pattern is None:return escape(text)
+    out=[];end=0
+    for hit in pattern.finditer(text):
+        out.append(escape(text[end:hit.start()]))
+        out.append(f'<span style="background-color:{bg};color:{fg}">{escape(hit.group())}</span>')
+        end=hit.end()
+    out.append(escape(text[end:]));return ''.join(out)
+
+
+def archive_records(root,query='',cancel=None):
+    """Read/search local meeting metadata only. Called off-GUI for a query."""
+    terms=search_terms(query);pattern=search_pattern(query);result=[]
+    for p in sorted(Path(root).glob('20*/meeting.json'),reverse=True):
+        if cancel is not None and cancel.is_set():return None
+        try:
+            if p.parent.is_symlink() or p.parent.resolve().parent!=Path(root).resolve():continue
+            d=read(p);dt=datetime.datetime.fromisoformat(d['date'])
+        except (OSError,ValueError,UnicodeError,KeyError,TypeError):continue
+        title=d.get('title')
+        if not isinstance(title,str):continue
+        snippet='';section='title'
+        if terms:
+            misses=set(terms)
+            title_fold=title.casefold();misses={x for x in misses if x not in title_fold}
+            # Search fields separately to avoid allocating one enormous string.
+            # Prefer a matching transcript/notes/summary snippet even when title matches.
+            def fields():
+                for key in ('rows','notes'):
+                    seq=d.get(key,[])
+                    for row in seq if isinstance(seq,list) else []:
+                        if isinstance(row,(list,tuple)) and len(row)>=3:
+                            yield key,str(row[1])+': '+str(row[2])
+                if isinstance(d.get('summary'),str):yield 'summary',d['summary']
+            for field,value in fields():
+                if cancel is not None and cancel.is_set():return None
+                folded=value.casefold();misses={x for x in misses if x not in folded}
+                if not snippet:
+                    hit=pattern.search(value)
+                    if hit:
+                        lo=max(0,hit.start()-28);hi=min(len(value),max(hit.end()+60,lo+100))
+                        snippet=('…' if lo else '')+value[lo:hi].replace('\n',' ')+('…' if hi<len(value) else '')
+                        section=field
+                if not misses and snippet:break
+            if misses:continue
+        result.append((p.parent,title,dt,d.get('duration'),d.get('pending'),d.get('recording_state'),snippet,section))
+    return result
+
+
+class MeetingTitle(QLabel):
+    activated=Signal()
+    def mouseDoubleClickEvent(self,event):
+        if event.button()==Qt.LeftButton:self.activated.emit();event.accept()
+        else:super().mouseDoubleClickEvent(event)
+    def keyPressEvent(self,event):
+        if event.key() in (Qt.Key_F2,Qt.Key_Return,Qt.Key_Enter):self.activated.emit();event.accept()
+        else:super().keyPressEvent(event)
+
+
+class TranscriptBrowser(QTextBrowser):
+    speakerActivated=Signal(QUrl)
+    def __init__(self,parent=None):
+        super().__init__(parent);self.keyboard_activation=False
+    def mouseDoubleClickEvent(self,event):
+        href=self.anchorAt(event.position().toPoint())
+        if event.button()==Qt.LeftButton and href.startswith(('speaker:','text:')):
+            action='rename-speaker:' if href.startswith('speaker:') else 'edit:'
+            self.speakerActivated.emit(QUrl(action+href.split(':',1)[1]));event.accept();return
+        super().mouseDoubleClickEvent(event)
+    def keyPressEvent(self,event):
+        self.keyboard_activation=event.key() in (Qt.Key_Return,Qt.Key_Enter)
+        try:super().keyPressEvent(event)
+        finally:self.keyboard_activation=False
+    def contextMenuEvent(self,event):
+        href=self.anchorAt(event.pos());menu=self.createStandardContextMenu(event.pos())
+        rename=None
+        if href.startswith(('speaker:','text:')):
+            menu.addSeparator();rename=menu.addAction('Переименовать участника' if href.startswith('speaker:') else 'Изменить текст')
+        chosen=menu.exec(event.globalPos())
+        if rename is not None and chosen==rename:
+            self.speakerActivated.emit(QUrl(('rename-speaker:' if href.startswith('speaker:') else 'edit:')+href.split(':',1)[1]))
+        menu.deleteLater()
+
+
 class MeetingDelegate(QStyledItemDelegate):
     """Compact dated archive. Keep the existing QListWidget data/selection."""
     def __init__(self, owner):
@@ -235,7 +402,7 @@ class MeetingDelegate(QStyledItemDelegate):
         self.owner = owner
 
     def sizeHint(self, option, index):
-        return QSize(1, 29 if not index.data(Qt.UserRole) else 58)
+        return QSize(1,29 if not index.data(Qt.UserRole) else 88 if index.data(Qt.UserRole+2) else 58)
 
     def paint(self, painter, option, index):
         owner = self.owner
@@ -277,20 +444,33 @@ class MeetingDelegate(QStyledItemDelegate):
                                clock_width, 18), Qt.AlignRight | Qt.AlignVCenter, clock)
         painter.drawText(QRect(content.left(), content.bottom()-13, content.width(), 15),
                          Qt.AlignLeft | Qt.AlignVCenter, duration)
+        snippet=index.data(Qt.UserRole+2) or ""
         title_rect = QRect(content.left(), content.top(), max(15, content.width()-clock_width-2),
-                           content.height()-15)
+                           30 if snippet else content.height()-15)
         painter.setPen(QColor(owner.fg))
         painter.setFont(QFont("Segoe UI", 9, QFont.DemiBold if selected else QFont.Normal))
         painter.save()
         painter.setClipRect(title_rect)
-        painter.drawText(title_rect, Qt.TextWordWrap | Qt.AlignTop, title)
+        pattern=owner._search_pattern
+        if pattern:
+            def rich(text,rect,font,color):
+                doc=QTextDocument();doc.setDefaultFont(font);doc.setDocumentMargin(0)
+                doc.setHtml(f'<span style="color:{color}">'+highlighted_text(text,pattern,owner.match_bg,owner.match_fg)+'</span>')
+                doc.setTextWidth(rect.width());painter.save();painter.setClipRect(rect)
+                painter.translate(rect.topLeft());doc.drawContents(painter,QRectF(0,0,rect.width(),rect.height()));painter.restore()
+            rich(title,title_rect,QFont("Segoe UI",9,QFont.DemiBold if selected else QFont.Normal),owner.fg)
+        else:painter.drawText(title_rect, Qt.TextWordWrap | Qt.AlignTop, title)
         painter.restore()
+        if snippet and pattern:
+            sr=QRect(content.left(),content.top()+31,content.width(),max(18,content.height()-47))
+            rich(snippet,sr,small,owner.muted)
         painter.restore()
 
 
 class App(QWidget):
     result = Signal(object, object)
     status = Signal(str)
+    searchResult = Signal(int,object)
 
     def __init__(self, startup_settings=None, recovered=None):
         super().__init__()
@@ -328,6 +508,10 @@ class App(QWidget):
         self._render_context = None
         self._compact_layout = False
         self._active_play_index = None
+        self._search_generation=0;self._search_cancel=None;self._search_pattern=None;self._search_pending=False
+        self._search_timer=QTimer(self);self._search_timer.setSingleShot(True)
+        self._search_timer.timeout.connect(self._start_search)
+        self.searchResult.connect(self._finish_search,Qt.QueuedConnection)
         root_layout = QHBoxLayout(self)
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
@@ -346,12 +530,17 @@ class App(QWidget):
         self.find = QLineEdit()
         self.find.setPlaceholderText("Поиск встреч")
         self.find.setAccessibleName("Поиск встреч")
+        self.find.setMaxLength(512)
         self.findIcon=self.find.addAction(QIcon(),QLineEdit.LeadingPosition)
         self.find.setToolTip("Поиск по названию, расшифровке и заметкам · Ctrl+K")
-        self.find.textChanged.connect(self.history)
+        self.find.textChanged.connect(self._search_changed)
         left.addWidget(self.find)
         self.newBtn = button("Новая запись", self.new, "go")
         left.addWidget(self.newBtn)
+        self.folderStore=FolderStore(ROOT)
+        self.folderPanel=FolderPanel(self.folderStore,self.side)
+        self.folderPanel.selected.connect(lambda *_:self.history())
+        left.addWidget(self.folderPanel)
         self.list = QListWidget()
         self.list.setObjectName("history")
         self.list.setMouseTracking(True)
@@ -360,9 +549,17 @@ class App(QWidget):
         self.list.setItemDelegate(MeetingDelegate(self))
         self.list.itemClicked.connect(self.open_item)
         self.list.itemActivated.connect(self.open_item)
+        self.list.itemDoubleClicked.connect(self.archive_double_click)
+        self.list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self.archive_menu)
         self.list.setAccessibleName("История встреч")
         left.addWidget(self.list, 1)
+        self.trashBtn=button("Корзина",self.show_trash,"quiet")
+        self.trashBtn.setAccessibleName("Корзина записей")
+        self.trashBtn.setToolTip("Восстановить встречи из локальной корзины")
+        left.addWidget(self.trashBtn)
         self.settingsBtn = button("Настройки", self.settings, "quiet")
+        self.settingsBtn.setAccessibleName("Настройки")
         left.addWidget(self.settingsBtn)
         self.localLabel = QLabel("●  Данные на этом компьютере")
         self.localLabel.setObjectName("mutedSmall")
@@ -380,7 +577,9 @@ class App(QWidget):
         self.kicker.setObjectName("kicker")
         self.kicker.setAccessibleName("Состояние встречи")
         v.addWidget(self.kicker)
-        self.title = QLabel("Новая встреча")
+        self.title=MeetingTitle("Новая встреча")
+        self.title.activated.connect(self.rename)
+        self.title.setFocusPolicy(Qt.StrongFocus)
         self.title.setObjectName("heading")
         self.title.setTextFormat(Qt.PlainText)
         self.title.setWordWrap(True)
@@ -397,7 +596,10 @@ class App(QWidget):
         self.reprocessBtn.setToolTip("Повторная обработка сохранённой записи")
         self.mini = button("Мини-режим", self.compact, "secondary")
         self.mini.setToolTip("Компактный режим")
-        self.headingRow = row((self.title, 1), self.renameBtn, self.mini, self.reprocessBtn, self.exportBtn)
+        self.deleteBtn=button("",lambda:self.delete_recording(),"quiet")
+        self.deleteBtn.setAccessibleName("Переместить запись в корзину")
+        self.deleteBtn.setToolTip("Переместить запись в корзину")
+        self.headingRow = row((self.title, 1), self.renameBtn, self.mini, self.reprocessBtn, self.exportBtn,self.deleteBtn)
         v.addLayout(self.headingRow)
         self.meta = QLabel()
         self.meta.setObjectName("mutedSmall")
@@ -501,12 +703,19 @@ class App(QWidget):
         v.addWidget(line)
 
         self.tools = QWidget()
-        self.kind = combo(TEMPLATES)
-        self.kind.setAccessibleName("Шаблон саммари")
+        self.kind=QComboBox();self.kind.setAccessibleName("Шаблон саммари")
+        self.kind.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.kind.setMinimumContentsLength(12)
+        self.kind.setMaximumWidth(360)
+        self.templateBtn=button("Шаблоны",self.manage_templates,"secondary")
+        self.templateBtn.setAccessibleName("Управление пользовательскими шаблонами саммари")
+        self.templateBtn.setToolTip("Создать, изменить или удалить пользовательский шаблон")
         self.summaryBtn = button("Создать саммари", self.summarize, "go")
-        self.tools.setLayout(row(self.kind,self.summaryBtn,None))
+        self.tools.setLayout(row((self.kind,1),self.templateBtn,self.summaryBtn,None))
+        self.reload_summary_templates()
         v.addWidget(self.tools)
-        self.view = QTextBrowser()
+        self.view=TranscriptBrowser()
+        self.view.speakerActivated.connect(self.link)
         self.view.setObjectName("transcript")
         self.view.setAccessibleName("Расшифровка встречи")
         self.view.setOpenLinks(False)
@@ -525,10 +734,12 @@ class App(QWidget):
         self.playBtn = button("", self.play, "go")
         self.playBtn.setAccessibleName("Воспроизвести или приостановить")
         self.rate = combo(["1×", "1.25×", "1.5×", "2×"])
+        self.rate.setObjectName("playbackRate")
         self.rate.setAccessibleName("Скорость воспроизведения")
         self.rate.currentIndexChanged.connect(
             lambda i: setattr(self.player, "speed", [1, 1.25, 1.5, 2][i])
         )
+        self.rate.currentIndexChanged.connect(self._rate_width)
         self.playBar.setLayout(row(self.playBtn,self.position,(self.slider,1),self.rate))
         v.addWidget(self.playBar)
 
@@ -538,6 +749,8 @@ class App(QWidget):
         self.entry.setPlaceholderText("Записать важное…")
         self.entry.setAccessibleName("Быстрая заметка")
         self.entry.returnPressed.connect(self.note)
+        self.entry.textChanged.connect(self.floating.entry.setText)
+        self.floating.entry.textChanged.connect(self.entry.setText)
         self.noteTime = QLabel("00:00")
         self.noteTime.setObjectName("timeChip")
         mark = button("", self.mark, "secondary")
@@ -549,6 +762,8 @@ class App(QWidget):
         v.addWidget(self.noteBar)
         self.searchShortcut = QShortcut(QKeySequence("Ctrl+K"), self)
         self.searchShortcut.activated.connect(lambda: self.find.setFocus())
+        self.renameShortcut=QShortcut(QKeySequence("F2"),self)
+        self.renameShortcut.activated.connect(self.rename)
         self.tabs.currentChanged.connect(self.render)
         self.list.setTextElideMode(Qt.ElideRight)
         self.theme()
@@ -599,6 +814,7 @@ class App(QWidget):
             label.setFixedWidth(112 if compact else 132)
         self.jumpBtn.setText("Конец" if compact else "К последней реплике")
         self.reviewBtn.setText("Сверка" if compact else "Сверить речь")
+        self.templateBtn.setText('' if compact else 'Шаблоны')
         self.mini.setText("" if compact else "Мини-режим")
         self.reprocessBtn.setText("" if compact else "Повторить обработку")
         if compact != self._compact_layout:
@@ -621,6 +837,11 @@ class App(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._responsive()
+
+    def _rate_width(self,*_):
+        fm=self.rate.fontMetrics()
+        self.rate.setFixedWidth(fm.horizontalAdvance(self.rate.currentText())+42)
+        self.rate.view().setMinimumWidth(max(fm.horizontalAdvance(self.rate.itemText(i)) for i in range(self.rate.count()))+42)
 
     def jump_to_last(self):
         bar = self.view.verticalScrollBar()
@@ -657,12 +878,18 @@ class App(QWidget):
                                contrast(self.accent,soft)) >= 4.5 else fg
         self.fg, self.soft, self.muted, self.hover, self.subtle = fg,soft,muted,hover,subtle
         self.bg, self.stroke = bg,stroke
+        self.match_bg="#e8cb75" if dark else "#f6df9e"
+        self.match_fg="#211c11"
+        self.speaker_palette=SPEAKER_DARK if dark else SPEAKER_LIGHT
         self.setProperty("accent", self.accent)
         self.floating.setProperty("accent", self.accent)
         self._icon_ink=ink
+        self.floating.stopBtn.setIcon(ui_icon("stop",ink))
+        self.floating.stopBtn.setIconSize(QSize(16,16))
         self.findIcon.setIcon(ui_icon("search",muted))
         for widget,name,color in (
             (self.newBtn,"plus",ink),(self.settingsBtn,"settings",muted),
+            (self.trashBtn,"trash",muted),(self.deleteBtn,"trash",muted),(self.templateBtn,"settings",muted),
             (self.renameBtn,"edit",muted),(self.exportBtn,"download",fg),
             (self.mini,"mini",fg),(self.reprocessBtn,"refresh",fg),
             (self.pauseBtn,"play" if self.rec and self.rec.paused else "pause",fg),
@@ -700,13 +927,16 @@ class App(QWidget):
             QLabel#info{{background:{soft};color:{fg};padding:8px;border-radius:6px;font-size:13px}}
             QLabel#infoError{{background:{subtle};color:{fg};padding:8px;border-left:3px solid {red};
                               border-radius:4px;font-size:13px}}
+            QPushButton,QComboBox,QSpinBox,QCheckBox,QTabBar,QListWidget,QMenu,QLineEdit,QPlainTextEdit,QTextBrowser,QLabel{{outline:0}}
             QPushButton{{border:1px solid transparent;border-radius:7px;padding:8px 11px;font-weight:500;
                          min-height:18px}}
             QPushButton:hover{{background:{hover}}}
             QPushButton#quiet{{color:{muted};padding:5px 7px}}
             QPushButton#go,QFrame#side QPushButton#go{{background:{self.accent};color:{ink};font-weight:600}}
             QPushButton#go:hover{{border:1px solid {fg}}}
-            QPushButton#secondary{{background:{bg};border:1px solid {stroke}}}
+            QPushButton#secondary,QPushButton#accentSwatch{{background:{bg};border:1px solid {stroke}}}
+            QPushButton#accentSwatch{{text-align:left;padding:5px 9px}}
+            QPushButton#accentSwatch:hover{{background:{subtle}}}
             QPushButton:disabled{{color:{muted};background:{subtle}}}
             QPushButton:focus,QLineEdit:focus,QPlainTextEdit:focus{{border:1px solid {control_accent}}}
             QLineEdit,QPlainTextEdit{{border:1px solid {stroke};border-radius:7px;padding:7px}}
@@ -719,6 +949,8 @@ class App(QWidget):
             QComboBox::drop-down{{subcontrol-origin:padding;subcontrol-position:top right;
                                  width:27px;border:none;background:transparent}}
             QComboBox::down-arrow{{image:url("{down_arrow}");width:14px;height:14px}}
+            QComboBox#playbackRate{{padding:6px 6px 6px 8px}}
+            QComboBox#playbackRate::drop-down{{width:21px}}
             QComboBox QAbstractItemView{{background:{bg};color:{fg};outline:none;
                                         border:1px solid {control_border};border-radius:6px;padding:4px;
                                         selection-background-color:{soft};selection-color:{self.accentText}}}
@@ -749,14 +981,25 @@ class App(QWidget):
             QListWidget#reviewIssues::item{{padding:5px 8px;border-radius:4px}}
             QListWidget#reviewIssues::item:hover{{background:{hover}}}
             QListWidget#reviewIssues::item:selected{{background:{soft};color:{self.accentText}}}
-            QTabBar::tab{{padding:8px 12px;border-bottom:2px solid transparent;
+            QTabBar::tab{{outline:0;padding:8px 12px;border-bottom:2px solid transparent;
                          font-size:14px;color:{muted}}}
             QTabBar::tab:selected{{color:{self.accentText};border-bottom:2px solid {self.accent};font-weight:600}}
-            QTabBar::tab:focus{{border:1px solid {self.accent}}}
+            QTabBar::tab:selected:focus{{border-bottom:2px solid {control_accent};outline:0}}
+            QCheckBox:focus{{border:1px solid {control_accent};border-radius:5px}}
+            QMenu::item:selected{{background:{soft};color:{self.accentText}}}
+            QToolButton{{background:{bg};color:{fg};border:1px solid {stroke};border-radius:7px;padding:5px 8px;outline:0}}
+            QToolButton:hover{{background:{hover}}}
+            QToolButton:focus{{border:1px solid {control_accent}}}
+            QToolButton::menu-indicator{{image:none;width:0px}}
             QFrame#divider{{background:{stroke}}}
             QFrame#recordBar,QFrame#player{{background:{subtle};border:1px solid {stroke};border-radius:9px}}
             QWidget#recordInner,QWidget#levelWave,QFrame#player QLabel{{background:transparent}}
             QFrame#composer{{background:{bg};border:1px solid {stroke};border-radius:9px}}
+            QWidget#floatingPanel{{background:{bg};border:1px solid {stroke};border-radius:9px}}
+            QWidget#floatingPanel QWidget#levelWave{{background:transparent;border:none}}
+            QWidget#floatingPanel QLineEdit{{padding:6px 8px;min-height:18px}}
+            QPushButton#miniStop{{background:{self.accent};color:{ink};padding:0px;border:1px solid transparent;border-radius:7px}}
+            QPushButton#miniStop:hover{{border:1px solid {fg}}}
             QSlider:horizontal{{background:transparent;min-height:26px}}
             QSlider:vertical{{background:transparent;min-width:26px}}
             QSlider::groove:horizontal{{height:4px;background:{track};border-radius:2px}}
@@ -779,6 +1022,8 @@ class App(QWidget):
             QScrollBar::add-page,QScrollBar::sub-page{{background:transparent;border:none}}
             QScrollArea{{border:none;background:{bg}}}
         """)
+        self.floating.setStyleSheet(self.styleSheet())
+        self._rate_width()
         self.view.document().setDefaultStyleSheet(
             f"body {{ color:{fg}; font-family:'Segoe UI'; font-size:15px; }} "
             f"a {{ color:{self.accentText}; text-decoration:none; }} "
@@ -922,55 +1167,146 @@ class App(QWidget):
             else:self.message('GigaAM v3 готова. Для обработки снова выберите её в меню записи.')
         self.worker(job,finish)
 
+    def _search_changed(self,*_):
+        self._search_generation+=1
+        if self._search_cancel:self._search_cancel.set()
+        self._search_timer.stop()
+        query=self.find.text().strip()
+        self._search_pattern=search_pattern(query)
+        if query:
+            self._search_pending=True;self.list.clear()
+            self._search_timer.start(125)
+        else:
+            self._search_pending=False;self._apply_history(archive_records(ROOT));self.render()
+
+    def _start_search(self):
+        generation=self._search_generation;query=self.find.text().strip()
+        if not query:return
+        event=threading.Event();self._search_cancel=event;root=ROOT
+        self.render()
+        def run():
+            try:records=archive_records(root,query,event)
+            except (OSError,ValueError,TypeError,UnicodeError):records=[]
+            if records is not None and not event.is_set():
+                try:self.searchResult.emit(generation,records)
+                except RuntimeError:pass # App was closed; no stale UI writes.
+        threading.Thread(target=run,daemon=True).start()
+
+    def _finish_search(self,generation,records):
+        if generation!=self._search_generation:return
+        self._search_pending=False;self._apply_history(records)
+
     def history(self):
-        self.list.clear()
-        day = ""
-        today = datetime.date.today()
-        for p in sorted(ROOT.glob("20*/meeting.json"), reverse=True):
+        if self.find.text().strip():self._search_changed();return
+        self._apply_history(archive_records(ROOT))
+
+    def _apply_history(self,records):
+        if not self.find.text().strip() and self.folderPanel.selected_id is not None:
             try:
-                if p.parent.is_symlink() or p.parent.resolve().parent!=ROOT.resolve():continue
-                d = read(p)
-                dt = datetime.datetime.fromisoformat(d["date"])
-            except (OSError,ValueError,UnicodeError,KeyError,TypeError):
-                continue
-            if not isinstance(d.get("title"),str):continue
-            query = self.find.text().strip().casefold()
-            if query:
-                # Match only local meeting content; no cloud index, requests,
-                # or reading audio itself.
-                searchable = [d.get("title","")]
-                for key in ("rows","notes"):
-                    sequence=d.get(key,[])
-                    for record in sequence if isinstance(sequence,list) else []:
-                        if isinstance(record,(list,tuple)) and len(record)>=3:
-                            searchable.extend([record[1],record[2]])
-                if not any(query in str(value).casefold() for value in searchable):
-                    continue
-            if day != dt.date():
-                day = dt.date()
-                label = {0: "Сегодня", 1: "Вчера"}.get(
-                    (today - day).days, day.strftime("%d.%m.%Y")
-                )
-                item = QListWidgetItem(label, self.list)
-                item.setFlags(Qt.NoItemFlags)
-            item = QListWidgetItem(dt.strftime("%H:%M") + "   " + d["title"], self.list)
-            item.setData(Qt.UserRole, p.parent)
-            dur = d.get("duration")
-            if p.parent == self.folder and self.rec:
-                duration_label = "Запись идёт"
-            elif d.get("recording_state")=="error":
-                duration_label="Требует проверки"
-            elif d.get("pending"):
-                duration_label = "Ожидает обработки"
-            elif isinstance(dur,(int,float)) and math.isfinite(dur) and dur >= 0:
-                duration_label = stamp(dur)
-            else:
-                duration_label = ""
-            item.setData(Qt.UserRole+1, (d["title"],dt.strftime("%H:%M"),duration_label))
-            item.setToolTip(d["title"] + (" · " + duration_label if duration_label else ""))
-            item.setFont(QFont("Segoe UI", 10))
-            if p.parent == self.folder:
-                self.list.setCurrentItem(item)
+                state=self.folderStore.snapshot();selected=self.folderPanel.selected_id
+                records=[entry for entry in records if state.assignments.get(entry[0].name)==selected]
+            except FolderError as exc:self.message("Папки недоступны · "+str(exc))
+        self.list.clear();day="";today=datetime.date.today()
+        for folder,title,dt,dur,pending,state,snippet,section in records:
+            if day!=dt.date():
+                day=dt.date();label={0:"Сегодня",1:"Вчера"}.get((today-day).days,day.strftime("%d.%m.%Y"))
+                item=QListWidgetItem(label,self.list);item.setFlags(Qt.NoItemFlags)
+            item=QListWidgetItem(dt.strftime("%H:%M")+"   "+title,self.list)
+            item.setData(Qt.UserRole,folder)
+            if folder==self.folder and self.rec:duration_label="Запись идёт"
+            elif state=="error":duration_label="Требует проверки"
+            elif pending:duration_label="Ожидает обработки"
+            elif isinstance(dur,(int,float)) and math.isfinite(dur) and dur>=0:duration_label=stamp(dur)
+            else:duration_label=""
+            item.setData(Qt.UserRole+1,(title,dt.strftime("%H:%M"),duration_label))
+            item.setData(Qt.UserRole+2,snippet);item.setData(Qt.UserRole+3,section)
+            item.setToolTip(title+(" · "+duration_label if duration_label else "")+("\n"+snippet if snippet else ""))
+            item.setFont(QFont("Segoe UI",10))
+            if folder==self.folder:self.list.setCurrentItem(item)
+
+    def archive_double_click(self,item):
+        folder=item.data(Qt.UserRole)
+        if not folder or self.busy or self.rec:return
+        # Defer until QListWidget has finished emitting itemActivated. The
+        # rename refreshes the archive and invalidates the old item object.
+        def rename_selected():
+            if self.folder==folder and not self.busy and not self.rec:self.rename()
+        QTimer.singleShot(0,rename_selected)
+
+    def archive_menu(self,pos):
+        if self.busy or self.rec:return
+        item=self.list.itemAt(pos)
+        folder=item.data(Qt.UserRole) if item else None
+        if not folder:return
+        try:completed_recording(ROOT,folder);deletable=True
+        except (OSError,ValueError,TypeError,UnicodeError):deletable=False
+        menu=QMenu(self)
+        rename=menu.addAction(ui_icon("edit",self.muted),"Переименовать")
+        move=menu.addAction("Переместить в папку…")
+        action=menu.addAction(ui_icon("trash",self.muted),"Переместить в корзину")
+        action.setEnabled(deletable)
+        chosen=menu.exec(self.list.viewport().mapToGlobal(pos))
+        if chosen==action and deletable:self.delete_recording(folder)
+        elif chosen==move:self.folderPanel.move_meeting(Path(folder).name,self)
+        elif chosen==rename:
+            if self.folder!=folder:self.open_item(item)
+            if self.folder==folder and not self.busy:self.rename()
+
+    def _confirm_trash(self,title):
+        box=QMessageBox(QMessageBox.Question,"Переместить в корзину",
+            "",QMessageBox.Yes|QMessageBox.No,self)
+        box.setTextFormat(Qt.PlainText)
+        box.setText("Переместить встречу «"+title+"» в корзину? Аудио, заметки и предыдущие версии сохранятся; восстановить запись можно в разделе «Корзина».")
+        box.setDefaultButton(QMessageBox.No)
+        box.button(QMessageBox.Yes).setText("В корзину")
+        box.button(QMessageBox.No).setText("Отмена")
+        return box.exec()==QMessageBox.Yes
+
+    def delete_recording(self,folder=None):
+        if self.busy or self.rec:return
+        folder=folder if folder is not None else self.folder
+        if not folder:return
+        try:data=completed_recording(ROOT,folder)
+        except (OSError,ValueError,TypeError,UnicodeError) as exc:self.message(str(exc));return
+        if not self._confirm_trash(data['title']):return
+        if self.busy or self.rec:return
+        active=bool(self.folder and Path(folder).resolve()==self.folder.resolve())
+        try:
+            if active:self.player.stop()
+            move_recording_to_trash(ROOT,folder)
+        except (OSError,ValueError,TypeError,UnicodeError) as exc:
+            self.message("Не удалось переместить запись · "+str(exc));return
+        if active:
+            self.folder=None;self.data={};self.player.pos=0;self._active_play_index=None
+            self.tabs.setCurrentIndex(0)
+        self.history();self.render()
+        self.message("Запись в корзине. Можно восстановить в разделе «Корзина».")
+
+    def show_trash(self):
+        if self.busy or self.rec:return
+        try:meetings=trashed_recordings(ROOT)
+        except (OSError,ValueError,TypeError,UnicodeError) as exc:self.message("Корзина недоступна · "+str(exc));return
+        d=QDialog(self);d.setObjectName("kiwiDialog");d.setWindowTitle("Корзина записей")
+        layout=QVBoxLayout(d);layout.setContentsMargins(18,16,18,14);layout.setSpacing(10)
+        info=QLabel("Записи в корзине остаются на диске вместе с аудио и предыдущими версиями. Выберите встречу, чтобы вернуть её в архив." if meetings else "Корзина пуста.")
+        info.setWordWrap(True);info.setObjectName("mutedSmall");layout.addWidget(info)
+        items=QListWidget();items.setObjectName("reviewIssues");items.setAccessibleName("Записи в корзине")
+        for folder,data in meetings:
+            entry=QListWidgetItem(datetime.datetime.fromisoformat(data['date']).strftime('%d.%m.%Y %H:%M')+"  ·  "+data['title'])
+            entry.setData(Qt.UserRole,folder);entry.setSizeHint(QSize(0,38));items.addItem(entry)
+        layout.addWidget(items,1)
+        restore=button("Восстановить",d.accept,"go");close=button("Закрыть",d.reject,"secondary")
+        restore.setEnabled(bool(meetings));restore.setDefault(False)
+        items.currentRowChanged.connect(lambda index:restore.setEnabled(index>=0))
+        layout.addLayout(row(None,close,restore))
+        if meetings:items.setCurrentRow(0)
+        area=d.screen().availableGeometry();d.resize(min(510,area.width()-32),min(420,area.height()-48))
+        if d.exec()!=QDialog.Accepted or not items.currentItem():return
+        if self.busy or self.rec:return
+        folder=items.currentItem().data(Qt.UserRole)
+        try:restore_recording(ROOT,folder)
+        except (OSError,ValueError,TypeError,UnicodeError) as exc:self.message("Не удалось восстановить запись · "+str(exc));return
+        self.history();self.render();self.message("Запись восстановлена в архиве.")
 
     def open_item(self, item):
         path=item.data(Qt.UserRole)
@@ -985,9 +1321,14 @@ class App(QWidget):
         self.data=d
         if 'duration' not in self.data or self.data.get('pending'):
             self.data['duration']=max(self.data.get('duration',0),raw_duration(path))
-        self.tabs.setCurrentIndex(0)
+        section=item.data(Qt.UserRole+3) if self._search_pattern else None
+        self.tabs.setCurrentIndex(1 if section=='summary' else 2 if section=='notes' else 0)
         self.message(self.data.get('recovery_error',''))
         self.render()
+        if self._search_pattern:
+            for term in search_terms(self.find.text()):
+                cursor=self.view.document().find(term)
+                if not cursor.isNull():cursor.clearSelection();self.view.setTextCursor(cursor);self.view.ensureCursorVisible();break
         if self.data.get('pending') and has_raw(path) and ready():
             if QMessageBox.question(self,'Kiwi','Завершить обработку сохранённых дорожек?')==QMessageBox.Yes:
                 self.process()
@@ -1002,17 +1343,15 @@ class App(QWidget):
             return False
 
     def rename(self):
-        if not self.data:
+        if not self.data or self.busy:
             return
         s, ok = QInputDialog.getText(
             self, "Название встречи", "Название", text=self.data["title"]
         )
-        if ok and s.strip():
-            self.data["title"] = s.strip()
-            self.data["manual"] = True
-            self.save()
-            self.history()
-            self.render()
+        if ok and s.strip() and s.strip()!=self.data['title']:
+            old=deepcopy(self.data);self.data['title']=s.strip();self.data['manual']=True
+            if not self.save():self.data=old
+            self.history();self.render()
 
     def _render_document(self, body, tab, active):
         bar = self.view.verticalScrollBar()
@@ -1041,7 +1380,8 @@ class App(QWidget):
         state = d.get("recording_state",d.get("status",""))
         error = d.get("recovery_error")
         title = d.get("title","Новая встреча")
-        self.title.setText(title)
+        self.title.setTextFormat(Qt.RichText if self._search_pattern else Qt.PlainText)
+        self.title.setText(highlighted_text(title,self._search_pattern,self.match_bg,self.match_fg) if self._search_pattern else title)
         self.title.setToolTip(title)
         self.title.setAccessibleName(title)
         self.renameBtn.setEnabled(bool(d) and not self.busy)
@@ -1095,12 +1435,19 @@ class App(QWidget):
         self.reprocessBtn.setAccessibleName(reprocess_label)
         self.newBtn.setEnabled(not active and not self.busy)
         self.settingsBtn.setEnabled(not self.busy)
+        self.trashBtn.setEnabled(not self.busy and not active)
+        self.folderPanel.setEnabled(not self.busy and not active)
+        self.deleteBtn.setVisible(bool(self.folder and is_completed_meeting(d) and not active))
+        self.deleteBtn.setEnabled(not self.busy and not active)
         self.tools.setVisible(tab == 1 and bool(d) and not active)
         self.summaryBtn.setEnabled(bool(d.get("rows")) and not active and not self.busy)
+        self.templateBtn.setEnabled(not active and not self.busy)
         count = len(d.get("notes",[]))
         self.tabs.setTabText(2, "Закладки" + (f"  {count}" if count else ""))
         self.noteBar.setVisible(active and not stopping)
         self.pauseBtn.setEnabled(not stopping)
+        self.floating.stopBtn.setEnabled(bool(active and not stopping))
+        self.floating.entry.setEnabled(bool(active and not stopping))
         self.jumpBtn.setVisible(tab == 0 and bool(d))
         self.reviewBtn.setVisible(tab==0 and self._review_eligible())
         self.reviewBtn.setEnabled(not self.busy and not active)
@@ -1130,11 +1477,14 @@ class App(QWidget):
                 tab,active)
             return
         if tab == 1:
-            raw = html.escape(d.get("summary") if isinstance(d.get("summary"),str) else "После встречи выберите шаблон и нажмите «Создать саммари».")
-            # Preserve the existing timestamp action; final validation of evidence
-            # belongs to the processing backend, not presentation.
-            body = re.sub(r"\[(\d+:\d+(?::\d+)?)\]",
-                          r'<a href="time:\1">\1</a>',raw).replace("\n","<br>")
+            raw=d.get("summary") if isinstance(d.get("summary"),str) else "После встречи выберите шаблон и нажмите «Создать саммари»."
+            # Match text before HTML escaping; preserve genuine timestamp anchors.
+            chunks=[];end=0
+            for hit in re.finditer(r"\[(\d+:\d+(?::\d+)?)\]",raw):
+                chunks.append(highlighted_text(raw[end:hit.start()],self._search_pattern,self.match_bg,self.match_fg))
+                chunks.append(f'<a href="time:{hit.group(1)}">'+highlighted_text(hit.group(1),self._search_pattern,self.match_bg,self.match_fg)+'</a>')
+                end=hit.end()
+            chunks.append(highlighted_text(raw[end:],self._search_pattern,self.match_bg,self.match_fg));body=''.join(chunks)
             stale = ('<p style="font-weight:600">Расшифровка или заметки изменены. '
                      'Обновите саммари вручную.</p>' if d.get("summary_stale") else "")
             self._render_document(
@@ -1142,7 +1492,7 @@ class App(QWidget):
                 'Проверяйте решения и поручения по расшифровке.</p>'+stale+'<p>'+body+'</p>',
                 tab,active)
             return
-        lines = []
+        lines = [];identifiers=speaker_ids(d)
         for i,(t,s,x) in enumerate(d.get("rows",[])):
             if tab == 0:
                 lines.append((t,s,x,"edit:"+str(i)))
@@ -1150,15 +1500,15 @@ class App(QWidget):
             lines.append((t,s,x,"note:"+str(i)))
 
         def a(url, txt, color):
-            safe = html.escape(str(txt)).replace("\n","<br>")
+            safe=highlighted_text(txt,self._search_pattern,self.match_bg,self.match_fg)
             if active or self.busy:
                 return f'<span style="color:{color}">{safe}</span>'
             return f'<a style="color:{color};text-decoration:none" href="{url}">{safe}</a>'
 
         header = ("Личные заметки и закладки" if tab==2 else
-                  "Расшифровка · нажмите текст или имя для редактирования" if not active else
+                  "Двойной щелчок по тексту или имени — редактировать" if not active else
                   "Распознавание · микрофон и звук приложения")
-        flag = "Предварительная" if active or pending else "Расшифровка"
+        flag="Предварительная" if active or pending else ""
         out=(f'<table width="100%" cellspacing="0" cellpadding="5"><tr>'
              f'<td style="font-size:12px;color:{self.muted}">{header}</td>'
              f'<td align="right" style="font-size:12px;color:{self.accentText}">{flag}</td>'
@@ -1171,15 +1521,23 @@ class App(QWidget):
             time_color=self.accentText if current or is_note else self.muted
             time_cell = f'<td width="69" style="font-size:13px">{a("time:"+stamp(t),stamp(t),time_color)}</td>'
             dot = "▪" if is_note else "●"
-            dot_cell=f'<td width="14" style="color:{self.accent};font-size:12px">{dot}</td>'
-            speaker_color=self.accentText if is_note else self.fg
-            speaker=f'<b>{a(op,s,speaker_color)}</b>'
+            row_index=int(op.split(':',1)[1])
+            speaker_color=self.accentText if is_note else self.speaker_palette[(int(identifiers[row_index][1:])-1)%len(self.speaker_palette)]
+            dot_cell=f'<td width="14" style="color:{speaker_color};font-size:12px">{dot}</td>'
+            speaker_op='speaker:'+op.split(':',1)[1] if op.startswith('edit:') else op
+            speaker=f'<b>{a(speaker_op,s,speaker_color)}</b>'
             if op.startswith("edit:"):
                 index=int(op.split(":",1)[1]);timing=d.get("row_timing",[])
                 if not isinstance(timing,list):timing=[]
                 if index<len(timing) and isinstance(timing[index],dict) and timing[index].get("overlap"):
                     speaker+=f'<br><small style="color:{self.muted}">Возможное перекрытие голосов · спикер условный</small>'
-            text=a(op,x,self.fg)
+                identity=self._speaker_evidence(index)
+                if identity:
+                    evidence=identity.get('evidence',[])
+                    source=time_label(evidence[0].get('start',0)) if evidence else ''
+                    speaker+=f'<br><small>{a("identity:"+str(index),"Авто · "+source,self.muted)}</small>'
+            text_op='text:'+op.split(':',1)[1] if op.startswith('edit:') else op
+            text=a(text_op,x,self.fg)
             if self._compact_layout:
                 out+=f'<tr{style}>{time_cell}{dot_cell}<td style="font-size:14px">{speaker}<br>{text}</td></tr>'
             else:
@@ -1348,54 +1706,127 @@ class App(QWidget):
             if self.data.get('rows')!=before:
                 self.message('Правка сохранена вместе с предыдущей версией. Для актуальных расхождений выполните сверку заново.')
 
+    def _speaker_evidence(self,index):
+        rows=self.data.get('rows',[])
+        if not 0<=index<len(rows):return None
+        for item in self.data.get('speaker_name_evidence',[]) if isinstance(self.data.get('speaker_name_evidence',[]),list) else []:
+            if isinstance(item,dict) and isinstance(item.get('row_indices'),list) and index in item['row_indices'] and item.get('name')==rows[index][1]:return item
+        return None
+
+    def _speaker_suggestions(self,index):
+        try:
+            from speaker_identity import analyze
+            from speaker_names import SpeakerNames
+            try:known=SpeakerNames(ROOT).list_names()
+            except (OSError,ValueError):known=[]
+            rows=self.data.get('rows',[]);timing=self.data.get('row_timing',[])
+            if not isinstance(timing,list) or len(timing)!=len(rows):return []
+            report=analyze(rows,timing,known,allow_auto=False)
+            return [x for x in report.get('items',[]) if x.get('speaker')==rows[index][1] and x.get('name') and x.get('status') in ('suggestion','conflict')][:5]
+        except (ImportError,OSError,ValueError,TypeError,KeyError,IndexError,RuntimeError):return []
+
+    @staticmethod
+    def _identity_note(item):
+        evidence=item.get('evidence',[])
+        if not isinstance(evidence,list) or not evidence:return str(item.get('reason',''))
+        first=evidence[0];return f"{item.get('reason','')} · {time_label(first.get('start',0))}\n{first.get('quote','')}"
+
     def link(self, url, *, preserve_summary=False):
-        typ, arg = url.toString().split(":", 1)
-        if typ == "time":
-            t = 0
-            for n in arg.split(":"):
-                t = t * 60 + int(n)
-            if not self.rec:
-                self.seek(t)
-            return
-        if self.busy or self.rec:
-            return
-        arr = self.data["rows" if typ == "edit" else "notes"]
-        i = int(arg)
-        t, s, x = arr[i]
-        dlg, l = dialog("Редактировать", self)
-        name = QLineEdit(s)
-        body = QPlainTextEdit(x)
-        allrows = QCheckBox("Переименовать во всей встрече")
-        l.addRow("Автор", name)
-        l.addRow(allrows)
-        l.addRow(body)
-        if accept(dlg, l, "Сохранить"):
-            updated_name=name.text() or s
-            updated_text=body.toPlainText()
-            changed=arr[i][2]!=updated_text or any((j==i or (allrows.isChecked() and r[1]==s)) and r[1]!=updated_name for j,r in enumerate(arr))
-            if not changed:return
-            old=deepcopy(self.data)
+        if ':' not in url.toString():return
+        typ,arg=url.toString().split(':',1)
+        if typ=='identity':typ='rename-speaker'
+        if typ in ('speaker','text'):
+            if not self.view.keyboard_activation:return
+            typ='rename-speaker' if typ=='speaker' else 'edit'
+        if typ=='time':
             try:
-                revision=save_revision(self.folder,old)
-                if preserve_summary and not revision:raise OSError('Предыдущая версия не сохранена')
-                if revision:self.data.setdefault('revisions',[]).append(revision)
-            except (OSError,ValueError) as exc:
-                self.message('Не удалось сохранить предыдущую версию · '+str(exc));return
-            for j,r in enumerate(arr):
-                if (allrows.isChecked() and r[1]==s) or j==i:r[1]=updated_name
-            arr[i][2]=updated_text
-            if typ=='edit':
-                self.data['transcript_edited']=True
-                timing=self.data.get('row_timing',[])
-                if isinstance(timing,list) and len(timing)==len(arr):
-                    for row,meta in zip(arr,timing):
-                        if isinstance(meta,dict):meta.update(speaker=row[1],text=row[2])
-            if self.data.get('summary'):
-                self.data['summary_stale']=True
-                if not preserve_summary:self.data.pop('summary',None)
-            if not self.save():self.data=old
-            self.history()
-            self.render()
+                t=0
+                for num in arg.split(':'):t=t*60+int(num)
+            except ValueError:return
+            if not self.rec:self.seek(t)
+            return
+        if self.busy or self.rec or typ not in ('edit','rename-speaker','note'):return
+        rename_speaker=typ=='rename-speaker';transcript=typ!='note'
+        arr=self.data.get('rows' if transcript else 'notes',[])
+        try:i=int(arg)
+        except ValueError:return
+        if not 0<=i<len(arr):return
+        t,s,x=arr[i]
+        dlg,l=dialog('Переименовать участника' if rename_speaker else 'Редактировать текст' if transcript else 'Редактировать заметку',self)
+        name=None;name_store=None;body=None;allrows=None
+        if rename_speaker:
+            from speaker_names import SpeakerNames
+            name_store=SpeakerNames(ROOT)
+            try:names=name_store.list_names()
+            except (OSError,ValueError,TypeError,UnicodeError):names=[]
+            name=QComboBox();name.setEditable(True);name.setInsertPolicy(QComboBox.NoInsert)
+            name.setAccessibleName('Имя участника · выбрать или ввести')
+            name.addItems(names);name.setEditText(s)
+            if name.completer():name.completer().setCaseSensitivity(Qt.CaseInsensitive)
+            allrows=QCheckBox('Переименовать во всей встрече');allrows.setChecked(True)
+            l.addRow('Участник',name)
+        elif not transcript:
+            name=QLineEdit(s);l.addRow('Автор',name)
+        if not rename_speaker:
+            body=QPlainTextEdit(x);body.setAccessibleName('Текст реплики' if transcript else 'Текст заметки');l.addRow(body)
+        if rename_speaker:
+            evidence=self._speaker_evidence(i)
+            if evidence:
+                info=QLabel("Автоматически определено из текста · "+self._identity_note(evidence));info.setTextFormat(Qt.PlainText);info.setWordWrap(True);info.setObjectName('mutedSmall');l.addRow(info)
+                original=evidence.get('speaker')
+                if isinstance(original,str) and original:
+                    l.addRow(button("Вернуть исходную метку "+original,lambda:name.setEditText(original),"secondary"))
+            suggestions=self._speaker_suggestions(i)
+            if suggestions:
+                choices=QComboBox();choices.setAccessibleName("Возможные имена по контексту")
+                for item in suggestions:choices.addItem(item['name']+(" · неоднозначно" if item['status']=='conflict' else " · предположение"),item)
+                detail=QLabel();detail.setTextFormat(Qt.PlainText);detail.setWordWrap(True);detail.setObjectName('mutedSmall')
+                def describe(*_):detail.setText(self._identity_note(choices.currentData()))
+                choices.currentIndexChanged.connect(describe);describe()
+                l.addRow("Из контекста",choices);l.addRow(detail)
+                l.addRow(button("Выбрать имя",lambda:name.setEditText(choices.currentData()['name']),"secondary"))
+        if allrows is not None:l.addRow(allrows)
+        if not accept(dlg,l,'Сохранить'):return
+        updated_name=(name.currentText() if rename_speaker else name.text()).strip() or s if name is not None else s
+        updated_text=body.toPlainText() if body is not None else x
+        apply_all=bool(allrows is not None and allrows.isChecked())
+        changed=arr[i][2]!=updated_text or any((j==i or (apply_all and r[1]==s)) and r[1]!=updated_name for j,r in enumerate(arr))
+        if not changed:return
+        old=deepcopy(self.data)
+        try:
+            revision=save_revision(self.folder,old)
+            if preserve_summary and not revision:raise OSError('Предыдущая версия не сохранена')
+            if revision:self.data.setdefault('revisions',[]).append(revision)
+        except (OSError,ValueError) as exc:self.message('Не удалось сохранить предыдущую версию · '+str(exc));return
+        if transcript:self.data['speaker_ids']=speaker_ids(self.data)
+        renamed=[]
+        for j,r in enumerate(arr):
+            if (apply_all and r[1]==s) or j==i:
+                if r[1]!=updated_name:renamed.append(j)
+                r[1]=updated_name
+        arr[i][2]=updated_text
+        if transcript:
+            self.data['transcript_edited']=True
+            if renamed and isinstance(self.data.get('speaker_name_evidence'),list):
+                retained=[]
+                for item in self.data['speaker_name_evidence']:
+                    if not isinstance(item,dict) or not isinstance(item.get('row_indices'),list):continue
+                    kept=[idx for idx in item['row_indices'] if idx not in renamed]
+                    if kept:retained.append(dict(item,row_indices=kept))
+                self.data['speaker_name_evidence']=retained
+            timing=self.data.get('row_timing',[])
+            if isinstance(timing,list) and len(timing)==len(arr):
+                for row,meta in zip(arr,timing):
+                    if isinstance(meta,dict):meta.update(speaker=row[1],text=row[2])
+        if self.data.get('summary'):
+            self.data['summary_stale']=True
+            if not preserve_summary:
+                self.data.pop('summary',None);self.data.pop('summary_template',None)
+        if not self.save():self.data=old
+        elif name_store is not None and updated_name!=s and not re.fullmatch(r'Спикер\s+\d+|Собеседники|Вы',updated_name,re.IGNORECASE):
+            try:name_store.remember(updated_name)
+            except (OSError,ValueError,TypeError,UnicodeError) as exc:self.message('Имя в записи изменено, но не сохранено в справочнике · '+str(exc))
+        self.history();self.render()
 
     def new(self, auto=None):
         if self.busy or self.rec or QApplication.activeModalWidget():return
@@ -1441,6 +1872,10 @@ class App(QWidget):
         except (OSError,ValueError) as exc:
             self.message('Запись не началась: не удалось создать журнал · '+str(exc));return
         self.folder=p;self.data=data
+        folder_error=''
+        if self.folderPanel.selected_id is not None:
+            try:self.folderStore.assign(p.name,self.folderPanel.selected_id)
+            except FolderError as exc:folder_error='Запись сохранена без папки · '+str(exc)
         r=Recorder(p)
         self.rec=r
         self.last=0;self.live=False;self.liveModel=None
@@ -1464,7 +1899,7 @@ class App(QWidget):
         self.wave.clear();self.waveApp.clear();self.floating.clear();self._active_play_index=None
         self.pauseBtn.setIcon(ui_icon('pause',self.fg));self.pauseBtn.setAccessibleName('Пауза записи');self.pauseBtn.setToolTip('Пауза записи')
         self.entry.clear();self.tabs.setCurrentIndex(0)
-        self.message();self.history();self.render()
+        self.message(folder_error);self.history();self.render()
         self.tray.showMessage('Kiwi','Запись началась · '+exe)
 
     def pause(self):
@@ -1473,15 +1908,21 @@ class App(QWidget):
             self.pauseBtn.setIcon(ui_icon('play' if self.rec.paused else 'pause',self.fg))
             self.pauseBtn.setAccessibleName('Продолжить запись' if self.rec.paused else 'Пауза записи')
             self.pauseBtn.setToolTip(self.pauseBtn.accessibleName())
-            self.recStatus.setText('Ⅱ  Запись на паузе' if self.rec.paused else '●  Запись идёт')
+            self.recStatus.setText('Запись на паузе' if self.rec.paused else '●  Запись идёт')
             if self.rec.paused:
                 self.wave.clear();self.waveApp.clear();self.floating.clear()
 
     def stop(self):
         if not self.rec:return
         r=self.rec
+        draft=self.entry.text().strip()
+        draft_record=None
+        if draft:
+            draft_record=[round(r.elapsed(),2),"Моя заметка",draft]
+            self.data.setdefault('notes',[]).append(draft_record)
         self.data.update(recording_state='stopping',pending=True)
         journal_ok=self.save()
+        if journal_ok and draft_record:self.entry.clear()
         stop_error=''
         try:r.stop()
         except Exception as exc:stop_error=str(exc)
@@ -1494,8 +1935,17 @@ class App(QWidget):
         if stop_error or not safely_stopped or not journal_ok:
             self.data.update(recording_state='error',pending=True,
                 recovery_error='Запись сохранена для восстановления; '+(stop_error or ('повторите остановку' if not safely_stopped else 'ошибка записи журнала')))
-            self.save();self.history();self.render()
-            self.message(self.data['recovery_error']);return
+            recovery_saved=self.save()
+            if recovery_saved and draft_record:self.entry.clear()
+            elif draft_record and not journal_ok and not safely_stopped:
+                # Record not committed; keep the draft in both note fields for retry.
+                self.data['notes'].remove(draft_record)
+            self.history();self.render()
+            warning=self.data['recovery_error']
+            if draft_record and not journal_ok and not recovery_saved:
+                warning+=' · Черновик заметки не удалось записать на диск; он сохранён в этом окне, скопируйте его.'
+                if safely_stopped:warning+=' '+draft
+            self.message(warning);return
         self.data.update(recording_state='pending',pending=True)
         self.data.pop('recovery_error',None)
         if not self.save():
@@ -1528,6 +1978,9 @@ class App(QWidget):
         if self.data.get('transcript_edited') and not explicit:
             self.message('Расшифровка редактировалась. Для повторной обработки подтвердите сохранение предыдущей версии.');return
         p=self.folder;previous=deepcopy(self.data);config=deepcopy(self.conf)
+        allow_names=(not explicit and previous.get('recording_state')=='pending' and not previous.get('row_timing')
+                     and not previous.get('asr_engine') and not previous.get('summary')
+                     and not previous.get('summary_template') and not previous.get('transcript_edited'))
         if selected_asr is not None:
             if selected_asr not in (ASR_STANDARD,ASR_GIGA):
                 self.message('Неизвестная модель распознавания. Выберите модель в меню записи.');return
@@ -1547,7 +2000,7 @@ class App(QWidget):
         self.message('Обработка…')
 
         def finish(result):
-            rows,timing=result
+            rows,timing,identities,identifiers=result
             if self.folder!=p:raise RuntimeError('Активная запись изменилась во время обработки')
             new=deepcopy(self.data)
             if not rows and previous.get('rows'):
@@ -1555,10 +2008,14 @@ class App(QWidget):
             else:
                 new['rows']=rows
                 new['row_timing']=timing
+                new['speaker_ids']=identifiers
+                if identities:new['speaker_name_evidence']=identities
+                else:new.pop('speaker_name_evidence',None)
                 if rows:new['asr_engine']=actual_asr
                 new.update(recording_state='completed',pending=False,transcript_edited=False)
                 new.pop('recovery_error',None)
-                if new.pop('summary',None):new['summary_stale']=True
+                if new.pop('summary',None):
+                    new['summary_stale']=True;new.pop('summary_template',None)
                 if rows and not new.get('manual'):
                     new['title']=' '.join(max(rows[:6],key=lambda r:len(r[2]))[2].split()[:6])[:55]
             new['duration']=max(new.get('duration',0),raw_duration(p))
@@ -1577,18 +2034,34 @@ class App(QWidget):
         def job():
             timing=[]
             rows=finalize(p,config,self.job_progress,timing=timing)
-            return rows,timing
+            identities=[];identifiers=speaker_ids(dict(rows=rows,row_timing=timing))
+            if allow_names and rows:
+                self.job_progress('Проверка явных представлений участников…')
+                try:
+                    from speaker_identity import analyze,apply_automatic
+                    report=analyze(rows,timing,allow_auto=True)
+                    if report.get('source_signature') is None:raise ValueError('Missing aligned timing')
+                    new_rows,new_timing,applied=apply_automatic(rows,timing,report)
+                    identities=[dict(item,row_indices=[i for i,(before,after) in enumerate(zip(rows,new_rows))
+                        if before[1]==item['speaker'] and after[1]==item['name'] and before[1]!=after[1]]) for item in applied]
+                    rows,timing=new_rows,new_timing
+                except (ImportError,OSError,ValueError,TypeError,KeyError,IndexError,RuntimeError):
+                    # Ambiguous/corrupt name evidence never blocks or rewrites ASR.
+                    identities=[]
+            return rows,timing,identities,identifiers
 
         self.worker(job,finish,fail)
 
     def note(self):
         if self.rec and self.entry.text().strip():
-            self.data["notes"].append(
-                [round(self.rec.elapsed(), 2), "Моя заметка", self.entry.text().strip()]
-            )
-            self.entry.clear()
-            self.save()
-            self.render()
+            text=self.entry.text().strip()
+            record=[round(self.rec.elapsed(),2),"Моя заметка",text]
+            notes=self.data.setdefault('notes',[]);notes.append(record)
+            if not self.save():
+                notes.pop()
+                if self.floating.isVisible():self.restore()
+                return
+            self.entry.clear();self.render()
 
     def mark(self):
         if self.rec:
@@ -1604,7 +2077,7 @@ class App(QWidget):
             r = self.rec
             t = r.elapsed()
             self.clock.setText(stamp(t))
-            self.recStatus.setText("Ⅱ  Запись на паузе" if r.paused else
+            self.recStatus.setText("Запись на паузе" if r.paused else
                                    "●  Запись · проверьте источник" if r.error else "●  Запись идёт")
             self.noteTime.setText(stamp(t))
             mic_level, app_level = measured_levels(r)
@@ -1723,59 +2196,133 @@ class App(QWidget):
         else:
             self.seek(self.player.pos)
 
+    def _template_store(self):
+        import summary_templates
+        return summary_templates.TemplateStore(ROOT)
+
+    def reload_summary_templates(self,preferred=None):
+        import summary_templates
+        chosen=preferred or self.kind.currentData()
+        self.kind.blockSignals(True);self.kind.clear()
+        for snapshot in summary_templates.builtin_templates():
+            self.kind.addItem(snapshot['name'],snapshot['id'])
+        self._template_error=''
+        try:custom=self._template_store().list_custom()
+        except (OSError,ValueError,TypeError,UnicodeError) as exc:
+            self._template_error='Не удалось открыть пользовательские шаблоны · '+str(exc);custom=[]
+        for snapshot in custom:self.kind.addItem(snapshot['name'],snapshot['id'])
+        self.kind.addItem('Своя инструкция (разово)','ad_hoc')
+        self.kind.setCurrentIndex(max(0,self.kind.findData(chosen)))
+        self.kind.blockSignals(False)
+
+    def _template_editor(self,store,parent,snapshot=None):
+        d=QDialog(parent);d.setObjectName("kiwiDialog");d.setWindowTitle("Изменить шаблон" if snapshot else "Новый шаблон")
+        layout=QVBoxLayout(d);layout.setContentsMargins(18,16,18,14);layout.setSpacing(9)
+        name=QLineEdit(snapshot['name'] if snapshot else '')
+        name.setAccessibleName('Название шаблона');name.setPlaceholderText('Например: Планёрка')
+        instruction=QPlainTextEdit(snapshot['instruction'] if snapshot else '')
+        instruction.setAccessibleName('Инструкция шаблона');instruction.setPlaceholderText('Что важно выделить в саммари?')
+        layout.addWidget(QLabel('Название'));layout.addWidget(name)
+        layout.addWidget(QLabel('Инструкция'));layout.addWidget(instruction,1)
+        hint=QLabel('Название — до 80 символов, инструкция — до 512. Kiwi сохраняет привязку к исходной расшифровке и не должен выдумывать факты.')
+        hint.setWordWrap(True);hint.setObjectName('mutedSmall');layout.addWidget(hint)
+        error=QLabel();error.setTextFormat(Qt.PlainText);error.setWordWrap(True);error.setObjectName('infoError');error.hide();layout.addWidget(error)
+        result=[]
+        def save_template():
+            try:
+                saved=store.update(snapshot['id'],name.text(),instruction.toPlainText(),expected_revision=snapshot['revision']) if snapshot else store.create(name.text(),instruction.toPlainText())
+            except (OSError,ValueError,TypeError,UnicodeError) as exc:error.setText(str(exc));error.show();return
+            result.append(saved);d.accept()
+        close=button('Отмена',d.reject,'secondary');save=button('Сохранить',save_template,'go')
+        layout.addLayout(row(None,close,save))
+        area=d.screen().availableGeometry();d.resize(min(510,area.width()-32),min(380,area.height()-48))
+        name.setFocus()
+        return result[0] if d.exec()==QDialog.Accepted and result else None
+
+    def manage_templates(self):
+        if self.rec or self.busy:return
+        store=self._template_store()
+        d=QDialog(self);d.setObjectName('kiwiDialog');d.setWindowTitle('Мои шаблоны саммари')
+        layout=QVBoxLayout(d);layout.setContentsMargins(18,16,18,14);layout.setSpacing(9)
+        hint=QLabel('Создавайте свои инструкции для повторного использования. Встроенные шаблоны не изменяются.')
+        hint.setObjectName('mutedSmall');hint.setWordWrap(True);layout.addWidget(hint)
+        items=QListWidget();items.setObjectName('reviewIssues');items.setAccessibleName('Пользовательские шаблоны');layout.addWidget(items,1)
+        error=QLabel();error.setTextFormat(Qt.PlainText);error.setWordWrap(True);error.setObjectName('infoError');error.hide();layout.addWidget(error)
+        preferred=[self.kind.currentData()]
+        entries=[]
+        def selected():
+            i=items.currentRow();return entries[i] if 0<=i<len(entries) else None
+        def refresh(wanted=None):
+            try:loaded=store.list_custom()
+            except (OSError,ValueError,TypeError,UnicodeError) as exc:
+                error.setText(str(exc));error.show();add.setEnabled(False);edit.setEnabled(False);remove.setEnabled(False);return
+            warning=getattr(store,'warning','')
+            if warning:error.setText(str(warning));error.show()
+            else:error.hide()
+            add.setEnabled(True);entries[:]=loaded;items.clear()
+            for i,snapshot in enumerate(entries):
+                item=QListWidgetItem(snapshot['name']);item.setToolTip(snapshot['instruction']);item.setSizeHint(QSize(0,38));items.addItem(item)
+                if snapshot['id']==wanted:items.setCurrentRow(i)
+            if entries and items.currentRow()<0:items.setCurrentRow(0)
+            edit.setEnabled(bool(entries));remove.setEnabled(bool(entries))
+        def create():
+            saved=self._template_editor(store,d)
+            if saved:preferred[0]=saved['id'];refresh(saved['id'])
+        def modify():
+            old=selected()
+            if old:
+                saved=self._template_editor(store,d,old)
+                if saved:preferred[0]=saved['id'];refresh(saved['id'])
+        def delete():
+            old=selected()
+            if not old:return
+            if QMessageBox.question(d,'Удалить шаблон?','Удалить выбранный пользовательский шаблон? Уже созданные саммари сохранятся.',
+                QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
+            try:store.delete(old['id'],expected_revision=old['revision'])
+            except (OSError,ValueError,TypeError,UnicodeError) as exc:error.setText(str(exc));error.show();return
+            if preferred[0]==old['id']:preferred[0]=None
+            refresh()
+        add=button('Создать',create,'go');edit=button('Изменить',modify,'secondary');remove=button('Удалить',delete,'secondary')
+        items.currentRowChanged.connect(lambda i:(edit.setEnabled(i>=0),remove.setEnabled(i>=0)))
+        items.itemDoubleClicked.connect(lambda *_:modify())
+        layout.addLayout(row(add,edit,remove,None));layout.addLayout(row(None,button('Закрыть',d.reject,'secondary')))
+        refresh(preferred[0]);area=d.screen().availableGeometry();d.resize(min(510,area.width()-32),min(400,area.height()-48));d.exec()
+        self.reload_summary_templates(preferred[0])
+
     def summarize(self):
         if self.busy or self.rec or not self.data.get("rows"):
             return
-        kind = self.kind.currentText()
-        if kind == TEMPLATES[-1]:
-            kind, ok = QInputDialog.getMultiLineText(self, "Саммари", "Инструкция")
-            if not ok or not kind:
-                return
-        remote = None
-        if self.conf.get("remote"):
-            d, l = dialog("Отправить текст в облако?", self)
-            url = QLineEdit(self.conf.get("url", ""))
-            modelname = QLineEdit(self.conf.get("model", ""))
-            key = QLineEdit()
-            key.setEchoMode(QLineEdit.Password)
-            l.addRow("HTTPS /chat/completions", url)
-            l.addRow("Модель", modelname)
-            l.addRow("Ключ на один запрос", key)
-            l.addRow(QLabel("Провайдер получит только расшифровку. Личные заметки остаются на устройстве."))
-            if not accept(d, l, "Отправить"):
-                return
-            from urllib.parse import urlsplit
-            import engine as summary_engine
-            try:
-                remote=summary_engine._summary_remote_config((url.text(),key.text(),modelname.text()))
-            except ValueError as exc:
-                self.message(str(exc));return
-            # A user-entered query may contain a bearer-like credential. It
-            # can be used for this explicitly approved request but not saved.
-            c=dict(self.conf,url=url.text() if not urlsplit(url.text()).query else '',model=modelname.text())
-            try:write(ROOT/'settings.json',c)
-            except (OSError,ValueError) as exc:
-                self.message('Не удалось сохранить настройки · '+str(exc));return
-            self.conf=c
-        elif (
-            not ready(FILES[3:])
-            and QMessageBox.question(
-                self, "Саммари", "Загрузить Qwen 2.5 3B и llama.cpp (около 2,12 ГБ)?"
-            )
-            != QMessageBox.Yes
-        ):
-            return
+        import summary_templates
+        chosen=self.kind.currentData()
+        try:
+            if chosen=='ad_hoc':
+                instruction,ok=QInputDialog.getMultiLineText(self,"Саммари","Инструкция")
+                if not ok or not instruction.strip():return
+                template_snapshot=summary_templates.ad_hoc_snapshot(instruction)
+            elif str(chosen).startswith('builtin:'):
+                template_snapshot=next((x for x in summary_templates.builtin_templates() if x['id']==chosen),None)
+                if template_snapshot is None:raise ValueError('Неизвестный шаблон')
+            else:template_snapshot=self._template_store().get(chosen)
+            template_snapshot=deepcopy(template_snapshot)
+        except (OSError,ValueError,TypeError,UnicodeError) as exc:self.message(str(exc));return
+        kind=template_snapshot['name'] if template_snapshot['builtin'] else template_snapshot['instruction']
+        # Cloud summary is intentionally disabled: local models only.
+        if (not ready(FILES[3:]) and QMessageBox.question(
+                self,"Саммари","Загрузить Qwen 2.5 3B и llama.cpp (около 2,12 ГБ)?")!=QMessageBox.Yes):return
 
-        snapshot=deepcopy(self.data)
+        snapshot=deepcopy(self.data);folder=self.folder
         def finish(x):
-            if self.data.get('summary'):
-                revision=save_revision(self.folder,self.data)
-                if revision:self.data.setdefault('revisions',[]).append(revision)
-            self.data['summary']=x
-            self.data['summary_stale']=False
-            self.save();self.render()
+            if self.folder!=folder:raise RuntimeError('Активная запись изменилась во время саммари')
+            old=deepcopy(self.data);new=deepcopy(old)
+            if old.get('summary'):
+                revision=save_revision(folder,old)
+                if not revision:raise OSError('Не удалось сохранить прежнюю версию')
+                new.setdefault('revisions',[]).append(revision)
+            new['summary']=x;new['summary_stale']=False;new['summary_template']=deepcopy(template_snapshot)
+            write(folder/'meeting.json',new)
+            self.data=new;self.render()
 
-        self.worker(lambda: summary(snapshot,kind,self.job_progress,remote),finish)
+        self.worker(lambda: summary(snapshot,kind,self.job_progress,template_snapshot=template_snapshot),finish)
 
     def export(self):
         if not self.data:
@@ -1799,19 +2346,37 @@ class App(QWidget):
         if self.busy:
             return
         d, l = dialog("Настройки", self)
-        c = self.conf.copy()
+        original=self.conf
+        c=original.copy()
+        committed=False
         theme = combo(["Системная", "Светлая", "Тёмная"])
         theme.setCurrentIndex(c.get("theme", 0))
         auto = combo(["Вручную", "Предлагать запись", "Записывать автоматически"])
         auto.setCurrentIndex(c.get("auto", 0))
 
+        def update_swatch():
+            col.setText(self.accent.upper())
+            col.setIcon(accent_swatch(self.accent,self.stroke))
+            col.setIconSize(QSize(22,22))
+            col.setAccessibleName("Акцентный цвет "+self.accent.upper())
+
+        def preview(*_):
+            # Apply only the visual choices to the live UI. Other draft fields
+            # never reach active recording, model settings or retention logic.
+            visual=original.copy();visual['theme']=theme.currentIndex()
+            if 'color' in c:visual['color']=c['color']
+            else:visual.pop('color',None)
+            self.conf=visual;self.theme();self.render();update_swatch()
+
         def pick():
             color = QColorDialog.getColor(QColor(self.accent), d)
             if color.isValid():
-                c["color"] = color.name()
-                col.setText(color.name())
+                c["color"] = color.name();preview()
 
-        col = button(self.accent, pick)
+        col = button(self.accent, pick,"secondary")
+        col.setObjectName("accentSwatch")
+        update_swatch()
+        theme.currentIndexChanged.connect(preview)
         days = QSpinBox()
         days.setRange(0, 3650)
         days.setSpecialValueText("Хранить бессрочно")
@@ -1824,8 +2389,6 @@ class App(QWidget):
         words.setPlaceholderText("гип=ГИП\nревит=Revit")
         words.setMaximumHeight(90)
         model_choice,model_info=self._asr_selector(c)
-        cloud = QCheckBox("Облачное саммари вместо локального")
-        cloud.setChecked(c.get("remote", False))
         for label, w in [
             ("Тема", theme),
             ("Акцент", col),
@@ -1837,7 +2400,6 @@ class App(QWidget):
             l.addRow(label, w)
         l.addRow("Распознавание речи",model_choice)
         l.addRow(model_info)
-        l.addRow(cloud)
         l.addRow(QLabel("Ctrl+Alt+R — запись    Ctrl+Alt+B — закладка"))
         l.addRow(
             button(
@@ -1845,44 +2407,54 @@ class App(QWidget):
                 lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(ROOT))),
             )
         )
-        if accept(d, l, "Сохранить"):
-            if (
-                auto.currentIndex() == 2
-                and QMessageBox.question(
-                    self,
-                    "Автозапись",
-                    "Запись начнётся при появлении окна, даже до входа в звонок. Продолжить?",
+        try:
+            if accept(d, l, "Сохранить"):
+                if (
+                    auto.currentIndex() == 2
+                    and QMessageBox.question(
+                        self,
+                        "Автозапись",
+                        "Запись начнётся при появлении окна, даже до входа в звонок. Продолжить?",
+                    )
+                    != QMessageBox.Yes
+                ):
+                    return
+                if (
+                    days.value()
+                    and days.value() != c.get("days")
+                    and QMessageBox.question(
+                        self,
+                        "Удаление аудио",
+                        "При следующем запуске аудио старше выбранного срока будет удалено безвозвратно. Продолжить?",
+                    )
+                    != QMessageBox.Yes
+                ):
+                    return
+                c.update(
+                    days=days.value(),
+                    theme=theme.currentIndex(),
+                    auto=auto.currentIndex(),
+                    remote=False,
+                    speakers=speakers.value() or -1,
+                    dict=words.toPlainText(),
+                    asr_engine=model_choice.currentData(),
                 )
-                != QMessageBox.Yes
-            ):
-                return
-            if (
-                days.value()
-                and days.value() != c.get("days")
-                and QMessageBox.question(
-                    self,
-                    "Удаление аудио",
-                    "При следующем запуске аудио старше выбранного срока будет удалено безвозвратно. Продолжить?",
-                )
-                != QMessageBox.Yes
-            ):
-                return
-            c.update(
-                days=days.value(),
-                theme=theme.currentIndex(),
-                auto=auto.currentIndex(),
-                remote=cloud.isChecked(),
-                speakers=speakers.value() or -1,
-                dict=words.toPlainText(),
-                asr_engine=model_choice.currentData(),
-            )
-            if c['asr_engine']==ASR_GIGA and not giga_ready():
-                self._download_giga(activate_settings=c);return
-            self._save_settings(c)
+                c.pop('url',None);c.pop('model',None)
+                if c['asr_engine']==ASR_GIGA and not giga_ready():
+                    # Keep the original settings active during a separate optional
+                    # download, and let its existing verified completion save c.
+                    self.conf=original;self.theme();self.render()
+                    committed=True
+                    self._download_giga(activate_settings=c);return
+                committed=self._save_settings(c)
+
+        finally:
+            if not committed and self.conf is not original:
+                self.conf=original;self.theme();self.render()
 
     def compact(self):
-        self.floating.show()
-        self.hide()
+        if not self.rec or self.busy or getattr(self.rec,'_stop_requested',False):return
+        self.hide();self.floating.show();self.floating.raise_();self.floating.entry.setFocus()
 
     def restore(self):
         self.floating.hide()
@@ -1899,6 +2471,8 @@ class App(QWidget):
             else:
                 self.message("Сначала завершите запись или дождитесь обработки")
             return
+        if self._search_cancel:self._search_cancel.set()
+        self._search_timer.stop()
         self.player.stop()
         self.tray.hide()
         e.accept()

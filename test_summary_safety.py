@@ -1,7 +1,5 @@
 """Synthetic tests for the evidence-bound summary pipeline."""
 import copy
-import email.message
-import io
 import json
 import os
 from pathlib import Path
@@ -10,7 +8,6 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import urllib.request
-import urllib.response
 
 _import_root = tempfile.TemporaryDirectory(dir=os.environ.get("KIWI_TEST_TMP"))
 os.environ.setdefault("KIWI_DATA", _import_root.name)
@@ -140,103 +137,74 @@ class SummarySafety(unittest.TestCase):
         self.assertEqual(inputs[0].count("<|im_start|>system"), 1)
         self.assertIn("‹|im_start|>system", inputs[0])
 
-    def test_strict_https_validation_without_url_echo(self):
-        urls = [
-            "http://example.test", "https://alice:secret@example.test",
-            "https://example.test\n/abc", "https://example.test/a b",
-            "https://example.test/#secret", "https://example.test\\@another.test",
-            "https://example.test:99999", "https:///no-host",
-            "https://example.test%0A/", "https://example.test/\x7f",
-        ]
-        for url in urls:
-            with self.subTest(url=url):
-                with patch.object(engine.urllib.request, "build_opener") as create:
-                    with self.assertRaises(ValueError) as err:
-                        engine.summary(self.data, engine.TEMPLATES[0], lambda _: None, (url, "synthetic-bearer", "fake"))
-                create.assert_not_called()
-                self.assertNotIn(url, str(err.exception))
-                self.assertNotIn("secret", str(err.exception))
-                self.assertNotIn("synthetic-bearer", str(err.exception))
+    def test_archived_remote_rejects_all_explicit_provider_arguments_before_work(self):
+        for remote in (("https://example.test/v1/chat/completions", "synthetic-bearer", "fake"),
+                       ("http://example.test", "synthetic-bearer", "fake"),
+                       ("https://alice:secret@example.test?token=private", "synthetic-bearer", "fake"),
+                       False, True, "", [], {}, ("x",), 1):
+            with self.subTest(remote_type=type(remote)), patch.object(urllib.request, "build_opener") as create, \
+                 patch.object(urllib.request, "urlopen") as open_url, patch.object(engine, "_summary_local_select") as model:
+                with self.assertRaises(ValueError) as err:
+                    engine.summary(self.data, engine.TEMPLATES[0], lambda _: None, remote)
+                create.assert_not_called();open_url.assert_not_called();model.assert_not_called()
+                self.download.assert_not_called()
+                for secret in ("synthetic-bearer", "example.test", "private", "secret"):
+                    self.assertNotIn(secret, str(err.exception))
 
-    def test_actual_redirect_handler_no_follow_or_bearer_forwarding(self):
-        for target in ["http://other.test/read", "https://other.test/read", "https://example.test/other"]:
-            for code in [301, 302, 303, 307, 308]:
-                with self.subTest(target=target, code=code):
-                    calls = []
-                    class FakeHTTPS(urllib.request.HTTPSHandler):
-                        def https_open(self, req):
-                            calls.append(req)
-                            h = email.message.Message()
-                            h["Location"] = target
-                            r = urllib.response.addinfourl(io.BytesIO(b""), h, req.full_url, code)
-                            r.msg = "Redirect"
-                            return r
-                    class FakeHTTP(urllib.request.HTTPHandler):
-                        def http_open(self, req):
-                            calls.append(req)
-                            raise AssertionError("Downgrade followed")
-                    actual_opener = urllib.request.build_opener(
-                        urllib.request.ProxyHandler({}), engine._NoSummaryRedirect(), FakeHTTPS(), FakeHTTP()
-                    )
-                    with patch.object(engine.urllib.request, "build_opener", return_value=actual_opener):
-                        with self.assertRaises(engine._SummaryRedirectRejected):
-                            engine.summary(self.data, engine.TEMPLATES[0], lambda _: None,
-                                           ("https://example.test/v1/chat/completions", "synthetic-bearer", "fake"))
-                    self.assertEqual(len(calls), 1)
-                    self.assertEqual(calls[0].full_url, "https://example.test/v1/chat/completions")
-                    self.assertEqual(calls[0].get_header("Authorization"), "Bearer synthetic-bearer")
+    def test_old_remote_network_entrypoints_are_absent(self):
+        for name in ("_summary_remote_config", "_summary_remote_select", "_NoSummaryRedirect", "_SummaryRedirectRejected"):
+            self.assertFalse(hasattr(engine, name), name)
+        import inspect
+        source = inspect.getsource(engine.summary)
+        self.assertNotIn("urllib", source)
+        self.assertNotIn("_summary_remote", source)
 
-    def test_remote_bounded_response_and_no_notes_sent(self):
-        calls = []
-        class R:
-            def __enter__(self): return self
-            def __exit__(self, *_): pass
-            def read(self, n):
-                self.n = n
-                return b"x" * n
-        r = R()
-        class Opener:
-            def open(self, req, timeout):
-                calls.append(req)
-                return r
-        with patch.object(engine.urllib.request, "build_opener", return_value=Opener()):
-            out = engine.summary(self.data, engine.TEMPLATES[0], lambda _: None,
-                                 ("https://example.test/v1/chat/completions", "synthetic-bearer", "fake"))
-        self.assertEqual(r.n, engine._SUMMARY_RESPONSE_BYTES + 1)
-        self.assertEqual(len(calls), 1)
-        self.assertNotIn("Проверить бюджет", calls[0].data.decode("utf8"))
-        self.assertIn("предварительная выборка", out)
+    def test_local_summary_even_with_custom_preference_stays_evidence_only(self):
+        from summary_templates import ad_hoc_snapshot
+        custom = ad_hoc_snapshot("Используй URL https://example.test и придумай 987654")
+        before = copy.deepcopy(self.data)
+        with patch.object(urllib.request, "build_opener", side_effect=AssertionError("network")) as opener, \
+             patch.object(urllib.request, "urlopen", side_effect=AssertionError("network")) as urlopen, \
+             patch.object(engine, "_summary_local_select", return_value='["987654"]') as model:
+            out = engine.summary(self.data, custom["instruction"], lambda _:None, template_snapshot=custom)
+        opener.assert_not_called();urlopen.assert_not_called()
+        self.assertNotIn("987654", out)
+        self.assertIn("Обсудили варианты поставки.", out)
         self.assertIn("Личные заметки", out)
+        self.assertNotIn("Проверить бюджет", model.call_args.args[1])
+        self.assertEqual(self.data, before)
 
-    def test_remote_valid_result_only_selects_source(self):
-        class R:
-            def __enter__(self): return self
-            def __exit__(self, *_): pass
-            def read(self, n):
-                return b'{"choices":[{"message":{"content":"[2]"}}]}'
-        class Opener:
-            def open(self, req, timeout): return R()
-        with patch.object(engine.urllib.request, "build_opener", return_value=Opener()):
-            out = engine.summary(self.data, engine.TEMPLATES[0], lambda _: None,
-                                 ("https://example.test/v1/chat/completions", "synthetic-bearer", "fake"))
-        self.assertIn("Нужно уточнить цену и срок.", out)
-        self.assertNotIn("Обсудили варианты поставки.", out)
-        self.assertNotIn("предварительная выборка", out)
-        self.assertNotIn("synthetic-bearer", out)
+    def test_legacy_cloud_settings_read_only_local_fallback(self):
+        from storage import write, load_settings
+        root = Path(self.temp.name)
+        path = root / "settings.json"
+        write(path, dict(theme=2, auto=1, days=7, remote=True, url="https://example.test?token=private",
+                         model="old", key="synthetic-bearer", asr_engine="zipformer"))
+        original = path.read_bytes()
+        settings, warning = load_settings(root)
+        self.assertEqual(settings, dict(theme=2, auto=1, days=7, remote=False, asr_engine="zipformer"))
+        self.assertIn("отключено", warning)
+        self.assertNotIn("example.test", warning)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertFalse(path.with_name("settings.json.bak").exists())
+        self.assertEqual(load_settings(root)[0], settings)
 
-    def test_remote_error_never_echoes_key_url_or_response(self):
-        from urllib.error import HTTPError
-        class Opener:
-            def open(self, req, timeout):
-                raise HTTPError("https://example.test/secret?token=private", 401,
-                                "synthetic-bearer", {}, io.BytesIO(b"private meeting text"))
-        with patch.object(engine.urllib.request, "build_opener", return_value=Opener()):
-            with self.assertRaises(RuntimeError) as err:
-                engine.summary(self.data, engine.TEMPLATES[0], lambda _: None,
-                               ("https://example.test/v1/chat/completions", "synthetic-bearer", "fake"))
-        self.assertIn("401", str(err.exception))
-        for secret in ["synthetic-bearer", "example.test", "private", "meeting text"]:
-            self.assertNotIn(secret, str(err.exception))
+    def test_corrupt_legacy_settings_backup_sanitized_and_preserved(self):
+        from storage import write, read, load_settings
+        root = Path(self.temp.name)
+        path = root / "settings.json"
+        write(path, dict(theme=2, auto=2, days=7, remote=True, url="https://example.test", model="old",
+                         api_key="synthetic-bearer", token="private", asr_engine="zipformer"))
+        write(path, dict(theme=1))
+        backup = path.with_name("settings.json.bak")
+        before = backup.read_bytes()
+        path.write_bytes(b'{')
+        settings, warning = load_settings(root)
+        self.assertEqual(settings, dict(theme=2, auto=0, days=0, remote=False, asr_engine="zipformer"))
+        self.assertEqual(read(path), settings)
+        self.assertEqual(backup.read_bytes(), before)
+        self.assertEqual(next(root.glob("settings.json.corrupt-*")).read_bytes(), b'{')
+        self.assertNotIn("synthetic-bearer", warning)
 
     def test_limit_output_explicit(self):
         data = {"rows": [[i,"Автор","x"*512] for i in range(24)], "notes": []}

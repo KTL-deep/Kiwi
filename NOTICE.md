@@ -1,4 +1,4 @@
-Kiwi 0.3.0 · Windows release
+Kiwi 0.4.0 · Windows release
 
 CPython 3.11.9 (PSF), NumPy (BSD), psutil (BSD), sounddevice and PortAudio (MIT), cffi (MIT), pycparser (BSD), sherpa-onnx (Apache 2.0), ONNX Runtime (MIT). See accompanying licenses and distribution metadata in runtime.
 Qt, PySide6 and Shiboken 6.8.3 are dynamically loaded under LGPL v3. Users may replace the libraries and debug modifications. Sources:

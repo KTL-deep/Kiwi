@@ -105,7 +105,8 @@ class AppSafety(unittest.TestCase):
         p=self.root/'20261229-100011-summary';p.mkdir();self.w.folder=p
         self.w.data=dict(title='Тест',date='2026-12-29T10:00:00',rows=[[.1,'Вы','Слова']],notes=[],summary='Существующее саммари',pending=False,recording_state='completed');self.w.save();self.w.conf['remote']=False
         started=threading.Event();proceed=threading.Event()
-        def slow_summary(snapshot,kind,progress,remote):
+        def slow_summary(snapshot,kind,progress,remote=None,*,template_snapshot=None):
+            self.assertIsNone(remote);self.assertIsNotNone(template_snapshot)
             started.set();proceed.wait(5);progress('Следующий блок');return 'НЕ ДОЛЖНО СОХРАНИТЬСЯ'
         with patch.object(main,'summary',side_effect=slow_summary):
             self.w.summarize();self.assertTrue(started.wait(5));self.w.cancel_current();proceed.set();self._wait_idle()

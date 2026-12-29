@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import stat
 import uuid
 
 ACTIVE = {'starting', 'recording', 'stopping', 'processing'}
@@ -114,6 +115,12 @@ def _validate_settings(d):
             invalid = True
     if out.get('speakers') == 0:
         out['speakers'] = -1
+    # Cloud summary is archived. Valid old settings are not rewritten during
+    # load; these obsolete provider fields are removed from active memory and
+    # will not be carried forward into a later explicit settings save.
+    out['remote'] = False
+    for field in ('url', 'model', 'key', 'api_key', 'token', 'bearer', 'provider'):
+        out.pop(field, None)
     return out, invalid
 
 
@@ -128,8 +135,11 @@ def load_settings(root):
     if not path.exists():
         return {}, ''
     damaged = False
+    former_cloud = False
     try:
-        data, damaged = _validate_settings(read(path))
+        raw = read(path)
+        former_cloud = raw.get('remote') is True
+        data, damaged = _validate_settings(raw)
     except (OSError, ValueError, UnicodeError):
         data, damaged = {}, True
         try:
@@ -137,9 +147,9 @@ def load_settings(root):
         except (OSError, ValueError, UnicodeError):
             pass
     if not damaged:
-        return data, ''
+        return data, ('Облачное саммари временно отключено. Используется локальная модель.' if former_cloud else '')
     data.update(auto=0, remote=False, days=0)
-    warning = 'Настройки повреждены. Автозапись, облако и автоудаление отключены; проверьте настройки.'
+    warning = 'Настройки повреждены. Автозапись и автоудаление отключены; саммари работает локально. Проверьте настройки.'
     try:
         preserve_corrupt(path)
         write(path, data, backup=False)
@@ -273,3 +283,93 @@ def save_revision(folder, data):
     dest = revisions / (datetime.now().strftime('%Y%m%d-%H%M%S-')+uuid.uuid4().hex[:8]+'.json')
     write(dest, data, backup=False)
     return dest.name
+
+
+TRASH_DIR = '.kiwi-trash'
+
+
+def is_completed_meeting(data):
+    """Only a validated completed meeting may leave the archive."""
+    if not _valid_meeting(data) or data.get('pending') is True:
+        return False
+    state = data.get('recording_state')
+    if state == 'completed':
+        return data.get('pending') is False
+    # Older versions did not write the explicit recording state.
+    return state is None and data.get('pending') is False and 'duration' in data
+
+
+def _not_reparse(path):
+    info=path.lstat()
+    if stat.S_ISLNK(info.st_mode) or getattr(info,'st_file_attributes',0) & getattr(stat,'FILE_ATTRIBUTE_REPARSE_POINT',0x400):
+        raise OSError('Символическая ссылка или точка повторной обработки недопустима')
+    return info
+
+
+def _direct_recording(parent, folder):
+    parent=Path(parent).resolve(strict=True)
+    folder=Path(folder)
+    if folder.parent.resolve(strict=True)!=parent or not re.match(r'^20\d{6}(?:$|[-_])',folder.name):
+        raise ValueError('Выберите запись из локального архива Kiwi')
+    candidate=parent/folder.name
+    if not stat.S_ISDIR(_not_reparse(candidate).st_mode) or candidate.resolve(strict=True).parent!=parent:
+        raise OSError('Недопустимый каталог записи')
+    metadata=candidate/'meeting.json'
+    if not stat.S_ISREG(_not_reparse(metadata).st_mode):
+        raise OSError('Недопустимый файл встречи')
+    data=read(metadata)
+    if not is_completed_meeting(data):raise ValueError('Можно перемещать только завершённые записи')
+    return candidate,data
+
+
+def completed_recording(root,folder):
+    return _direct_recording(Path(root).resolve(strict=True),folder)[1]
+
+
+def _trash_root(root,*,create=False):
+    root=Path(root).resolve(strict=True)
+    trash=root/TRASH_DIR
+    if not os.path.lexists(trash):
+        if not create:return None
+        trash.mkdir()
+    if not stat.S_ISDIR(_not_reparse(trash).st_mode) or trash.resolve(strict=True).parent!=root:
+        raise OSError('Недопустимый каталог корзины')
+    return trash
+
+
+def move_recording_to_trash(root,folder):
+    """Rename one validated directory on the same volume; never delete audio.
+
+    The archive and trash are beneath the single-instance local data root. A
+    pre-existing destination (including a broken symlink) is never overwritten.
+    No copy/delete fallbacks: a locked directory or rename failure leaves the
+    original meeting untouched.
+    """
+    root=Path(root).resolve(strict=True)
+    original,_=_direct_recording(root,folder)
+    trash=_trash_root(root,create=True)
+    dest=trash/original.name
+    if os.path.lexists(dest):raise FileExistsError('Такая запись уже находится в корзине')
+    os.rename(original,dest)
+    return dest
+
+
+def trashed_recordings(root):
+    trash=_trash_root(root)
+    if trash is None:return []
+    meetings=[]
+    for folder in sorted(trash.iterdir(),reverse=True):
+        try:meetings.append(_direct_recording(trash,folder))
+        except (OSError,ValueError,TypeError,UnicodeError):continue
+    return meetings
+
+
+def restore_recording(root,folder):
+    root=Path(root).resolve(strict=True)
+    trash=_trash_root(root)
+    if trash is None:raise ValueError('Корзина пуста')
+    original,_=_direct_recording(trash,folder)
+    dest=root/original.name
+    if os.path.lexists(dest):raise FileExistsError('Запись с таким именем уже есть в архиве. Данные не изменены.')
+    os.rename(original,dest)
+    return dest

@@ -1,0 +1,88 @@
+name: Kiwi 0.4.0 release
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build-test:
+    if: contains(github.event.head_commit.message, '[release kiwi 0.4.0]')
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.9'
+      - name: Pinned Windows toolchain and exact build
+        shell: pwsh
+        run: .github/scripts/build-release-040.ps1
+      - name: Verify archives, payload, packaged runtime and DPI
+        shell: pwsh
+        run: .github/scripts/verify-release-040.ps1 -Work "$env:RUNNER_TEMP\kiwi-release-040" -Commit $env:GITHUB_SHA
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kiwi-0.4.0
+          path: ${{ runner.temp }}/kiwi-release-040/release/*
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    needs: build-test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: kiwi-0.4.0
+          path: release
+      - name: Verify exact source and publish exact regular release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=v0.4.0
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" == "$GITHUB_SHA" ]]
+          for path in "git/ref/tags/$tag" "releases/tags/$tag"; do
+            if msg="$(gh api "repos/$GITHUB_REPOSITORY/$path" 2>&1)"; then
+              echo "Refusing to overwrite existing release/tag $tag"; exit 1
+            fi
+            grep -q 'HTTP 404' <<< "$msg" || { echo "Could not verify tag absence"; exit 1; }
+          done
+          cd release
+          [[ "$(find . -maxdepth 1 -type f | wc -l)" -eq 4 ]]
+          sha256sum -c SHA256SUMS.txt
+          python - <<'PY'
+          import zipfile,os
+          with zipfile.ZipFile('Kiwi-Source-0.4.0.zip') as z:
+              assert z.comment.decode()==os.environ['GITHUB_SHA']
+              assert z.testzip() is None
+          PY
+          cat > "$RUNNER_TEMP/kiwi-notes.md" <<'NOTES'
+          **Kiwi 0.4.0 — удобнее работать с записями, расшифровками и протоколами встреч.**
+
+          - Папки и поиск записей, восстановление из корзины; компактное окно и фокус, обновлённые настройки темы с 15 цветами. Отдельные действия двойного нажатия для названия, спикера и текста, компактный выбор скорости воспроизведения.
+          - Добавлены многоразовые локальные шаблоны саммари (создание, изменение и удаление) и сохранение выбранного шаблона в истории протокола. Встроенные шаблоны защищены. Сверяйте важные цитаты, числа и выводы с аудио.
+          - Вручную введённые имена спикеров доступны для повторного выбора; они не устанавливаются автоматически на основе голоса или прежних встреч.
+          - При первом распознавании Kiwi может назвать спикера по явному представлению себя в отдельной реплике. Обращение по имени и последующий ответ — только подсказка для ручной проверки. Перекрытия, противоречия и совпадения имён не считаются доказательством личности. Доступна точная реплика и время; ручные имена не заменяются автоматически. Это не биометрия.
+          - Облачное саммари временно отключено: старые настройки провайдера не активируют запросы. Генерация протокола — локальная, модель Qwen загружается отдельно после подтверждения. Сохраняются исходное аудио, заметки и предыдущие версии.
+
+          **Загрузка:** Portable — распаковать ZIP и запустить Kiwi.exe; Setup — установка для текущего пользователя без прав администратора. Модели скачиваются отдельно после согласия, затем распознавание и протокол работают локально.
+
+          **Контроль:** полный тестовый набор, интерфейс при разных DPI, реальные синтетические записи обеими моделями, точный исходный код, архивы, содержимое и запуск Windows, обновление прежней версии с сохранением тестовых данных. Физические микрофон, RDP/Bluetooth и реальная двухчасовая речь пока не проверены. Перекрывающиеся голоса на одном канале не разделяются акустически; имена, решения, сроки и числа всегда проверяйте по записи.
+
+          Сборки не подписаны Authenticode, автообновления нет. Перед обновлением сделайте резервную копию данных, проверьте SHA256SUMS. Source ZIP содержит точный исходник версии; лицензии зависимостей включены; новая лицензия приложения не назначена.
+
+          Windows meeting recorder with local Russian ASR and evidence-linked protocols, reusable local summary templates, explicit speaker-name evidence and improved workspace. Cloud summary is archived. Unsigned binaries; real RDP and microphones require independent validation.
+          NOTES
+          gh release create "$tag" --target "$GITHUB_SHA" --latest --title "Kiwi 0.4.0" --notes-file "$RUNNER_TEMP/kiwi-notes.md" Kiwi-Portable-0.4.0.zip Kiwi-Setup-0.4.0.exe Kiwi-Source-0.4.0.zip SHA256SUMS.txt
+          gh release view "$tag" --json isDraft,isPrerelease,tagName,url,assets --jq 'select((.isPrerelease|not) and (.isDraft|not) and (.assets|length)==4) | .url' | grep -q '^https://github.com/'
+          mkdir downloaded
+          gh release download "$tag" --dir downloaded
+          cd downloaded
+          sha256sum -c SHA256SUMS.txt
