@@ -1,0 +1,94 @@
+{
+  "decoder.onnx": [
+    2093080,
+    "dcbe1ffa0211e77ca6d3a80164df13fbda3ec00e47d12b9f449f89572df12136"
+  ],
+  "encoder.int8.onnx": [
+    70876638,
+    "eb6c12fbad810d5bc3e427802e604604c69b5943a91feebc43424dd09d9ec407"
+  ],
+  "ggml-base.dll": [
+    663040,
+    "0264afa371c8098add67f4227a804b3d2e026b11496d0c259dc2509113afb427"
+  ],
+  "ggml-cpu-alderlake.dll": [
+    878080,
+    "e23e8b688051ec5b8bc95779801f2537f12c3f43b3ca2b3fa8b066f7a1e9e5ff"
+  ],
+  "ggml-cpu-haswell.dll": [
+    881664,
+    "67785d8c3028e24b97696900de5ec47a7ecaed9969fbc2596b05a407bab1bb02"
+  ],
+  "ggml-cpu-icelake.dll": [
+    1106432,
+    "0c829f886f12ab1623d71bdd7213fa4ef07f65ec2f191de81a4b0f0a580ef711"
+  ],
+  "ggml-cpu-sandybridge.dll": [
+    766464,
+    "d19f88678585b5d85aed68f62ecd5f879ef936aef89e755397d750a7cbb553d9"
+  ],
+  "ggml-cpu-sapphirerapids.dll": [
+    1369600,
+    "8019e8576cb2dc66eaaebfafaa2ee3ecca11bad0fe4f1a8d801121418f478c32"
+  ],
+  "ggml-cpu-skylakex.dll": [
+    1104384,
+    "e697936d0ece658ca67165d04a229bde21f1bfffbf6f5904ffcc6c71cd434036"
+  ],
+  "ggml-cpu-sse42.dll": [
+    601088,
+    "984d0713046fe5bb88d6dcc49f9ccb620695f50f76f1f02fecf5ef09d6ea92ad"
+  ],
+  "ggml-cpu-x64.dll": [
+    594432,
+    "d1cf3e3c0a111e8ff151bdf3856c0d206f6545fe02ad9cd0ef694062c5524afd"
+  ],
+  "ggml-rpc.dll": [
+    132096,
+    "778973539d7b92bfdff34489bb9b0e2e920a4686c235a0ccaa5e6d0622e1d634"
+  ],
+  "ggml.dll": [
+    93696,
+    "a20e4824a96e2ecb9c8689c4b454dba26ac195f0a47981399b453dc3eba43775"
+  ],
+  "joiner.int8.onnx": [
+    259417,
+    "93f2e1d12b78d53e7802f1606488c14bb3d764b15fadf5ef6c022f6ba1fa40f7"
+  ],
+  "libcurl-x64.dll": [
+    3144776,
+    "5bd5fda8cf2bef630dd4eed5e60b65af2aed9c76c1818c36133701c09cf6d0ac"
+  ],
+  "libomp140.x86_64.dll": [
+    634936,
+    "9ab1cb787e52b2a36133899c01c1db1f876067d1471cd224ead85f40a8152b99"
+  ],
+  "llama-cli.exe": [
+    2785792,
+    "e5979f79b765e842a622d98279dbf7c82b0d50d55ec5c96f2eca08134c1ff679"
+  ],
+  "llama.dll": [
+    1917952,
+    "0357a6eb8397617ab5d0a6a4a0d7c211f11617669d8173f161f53d09438f2cee"
+  ],
+  "model.onnx": [
+    5992913,
+    "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079"
+  ],
+  "mtmd.dll": [
+    682496,
+    "e70e444966d9c0e37a4da7d5c6210283ddb0b57dd66be87b3f7b5ad59f7fd370"
+  ],
+  "qwen.gguf": [
+    2104932768,
+    "626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d"
+  ],
+  "tokens.txt": [
+    6388,
+    "93bbbc0bae6b78c0bbb743d4aa9fded3bb5ff3aac5f0200e3a769a5a05e0fdf6"
+  ],
+  "voice.onnx": [
+    29596979,
+    "98daf9bcf1c8abf3db374fec4c27a5eda7c58705bb3f180d057b085a72a88bb5"
+  ]
+}
